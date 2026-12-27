@@ -1,0 +1,11 @@
+{
+  "target": "aarch64-unknown-linux-gnu",
+  "linkage": "static",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "built_at_utc": "2026-12-27T19:40:58.486770+00:00",
+  "source_sha256": "efb7e3cac4c965835b053d1e222384d23bc724278566038da9b11054bc663d09",
+  "binary_sha256": "9f4aff3a5193549901ed768874c231ad154d5766d47ce5f680eff90d393f23b8",
+  "device_tested": false,
+  "kmod_source_sha256": "afaf250a6c6ada47367d707792db25e098e72b297861dbfa71202487cb8fa342",
+  "kmod_binary_sha256": "b7515fabfbaf6bb48113d77f940d6ef5a82a54c938067beb82f2c2d0234c28b4"
+}
