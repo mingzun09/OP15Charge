@@ -17,8 +17,12 @@ class PackagingTests(unittest.TestCase):
         v, c = build.version()
         build.check_version_sync(str(ROOT), v, c)
         upd = json.loads((ROOT / 'update.json').read_text(encoding='utf-8'))
+        mod_upd = json.loads((ROOT / 'module/update.json').read_text(encoding='utf-8'))
         self.assertEqual(upd['version'], v)
         self.assertEqual(str(upd['versionCode']), c)
+        self.assertEqual(mod_upd, upd)
+        prop = (ROOT / 'module/module.prop').read_text(encoding='utf-8')
+        self.assertIn('updateJson=https://raw.githubusercontent.com/mingzun09/OP15Charge/main/update.json', prop)
 
     def test_elf_validation_rules(self):
         bad = b'\x7fELF\x02\x01' + b'\x00' * 12 + struct.pack('<H', 62) + b'\x00' * 44
@@ -35,7 +39,7 @@ class PackagingTests(unittest.TestCase):
             build.validate('bin/op15chg', bytes(hdr))
 
     def test_clean_module_layout(self):
-        for rel in ('module.prop', 'customize.sh', 'service.sh', 'uninstall.sh', 'action.sh',
+        for rel in ('module.prop', 'update.json', 'customize.sh', 'service.sh', 'uninstall.sh', 'action.sh',
                     'bin/ctl.sh', 'bin/cvchg.ko', 'bin/uvctl.ko', 'etc/config.ini',
                     'webroot/index.html', 'webroot/style.css', 'webroot/app.js', 'webroot/unlock.js'):
             self.assertTrue((ROOT / 'module' / rel).is_file(), rel)

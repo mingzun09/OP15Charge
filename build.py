@@ -90,7 +90,7 @@ def validate(arc: str, data: bytes):
             raise SystemExit(f"! {arc} failed 6-gate ABI/kCFI/SCS verification:\n{res.stdout}\n{res.stderr}")
     if arc == "module.prop":
         text = data.decode("utf-8", "replace")
-        for k in ("id=", "version=", "versionCode="):
+        for k in ("id=", "version=", "versionCode=", "updateJson="):
             if not any(l.startswith(k) for l in text.splitlines()):
                 raise SystemExit(f"! module.prop 缺少 {k}")
     if is_text(arc) and b"\r" in data:
@@ -101,14 +101,20 @@ def check_version_sync(proj_dir: str, v: str, c: str):
     plain = v.lstrip("v")
     minor = ".".join(plain.split(".")[:2])
     upd_path = os.path.join(proj_dir, "update.json")
-    if os.path.exists(upd_path):
-        with open(upd_path, encoding="utf-8") as uf:
+    mod_upd_path = os.path.join(proj_dir, "module", "update.json")
+    for label, up in (("update.json", upd_path), ("module/update.json", mod_upd_path)):
+        if not os.path.exists(up):
+            raise SystemExit(f"! 缺少 {label}")
+        with open(up, encoding="utf-8") as uf:
             upd = json.load(uf)
         if upd.get("version") != v or int(upd.get("versionCode", -1)) != int(c):
-            raise SystemExit(f"! update.json ({upd.get('version')}/{upd.get('versionCode')}) 与 module.prop ({v}/{c}) 不一致")
+            raise SystemExit(f"! {label} ({upd.get('version')}/{upd.get('versionCode')}) 与 module.prop ({v}/{c}) 不一致")
         expected_zip = f"/releases/download/{v}/OP15Charge_{v}.zip"
         if not str(upd.get("zipUrl", "")).endswith(expected_zip):
-            raise SystemExit(f"! update.json zipUrl 应以 {expected_zip} 结尾")
+            raise SystemExit(f"! {label} zipUrl 应以 {expected_zip} 结尾")
+    with open(upd_path, encoding="utf-8") as uf1, open(mod_upd_path, encoding="utf-8") as uf2:
+        if json.load(uf1) != json.load(uf2):
+            raise SystemExit("! module/update.json 与根目录 update.json 内容不一致")
     with open(os.path.join(proj_dir, "Cargo.toml"), encoding="utf-8") as cf:
         cargo = cf.read()
     m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo)
@@ -159,7 +165,7 @@ def pack_source(proj_dir: str, out_src: str):
                         continue
                     p = os.path.join(dirpath, n)
                     arc = os.path.relpath(p, proj_dir).replace("\\", "/")
-                    if arc in ("module/bin/op15chg", "module/bin/cvchg.ko"):
+                    if arc in ("module/bin/op15chg", "module/bin/cvchg.ko", "module/bin/uvctl.ko"):
                         continue
                     data, _ = load(arc, p)
                     zi = zipfile.ZipInfo(arc, now_t)
@@ -183,7 +189,7 @@ def main():
         os.remove(out)
 
     files = collect()
-    required = {"module.prop", "customize.sh", "service.sh", "uninstall.sh", "action.sh", "bin/op15chg", "bin/ctl.sh", "etc/config.ini", "etc/build-info.json", "webroot/index.html", "webroot/app.js", "webroot/style.css"}
+    required = {"module.prop", "update.json", "customize.sh", "service.sh", "uninstall.sh", "action.sh", "bin/op15chg", "bin/ctl.sh", "etc/config.ini", "etc/build-info.json", "webroot/index.html", "webroot/app.js", "webroot/style.css", "webroot/unlock.js"}
     missing = required - {a for a, _ in files}
     if missing:
         raise SystemExit(f"! 缺少必备文件: {sorted(missing)}")
