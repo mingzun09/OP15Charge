@@ -9,7 +9,7 @@ if ! command -v abort >/dev/null 2>&1; then
   return 1 2>/dev/null || exit 1
 fi
 [ -n "${MODPATH:-}" ] || abort "MODPATH 为空，安装环境异常"
-ui_print "- 一加15充电 OP15Charge v1.1.0"
+ui_print "- 一加15充电 OP15Charge v1.2.0"
 ABI=$(getprop ro.product.cpu.abi 2>/dev/null)
 SDK=$(getprop ro.build.version.sdk 2>/dev/null)
 [ "$ABI" = "arm64-v8a" ] || abort "仅支持 arm64-v8a；当前 ABI: ${ABI:-unknown}"
@@ -32,6 +32,7 @@ ui_print "- 无需 system 挂载；可与调度类模块独立共存"
 [ -f "$MODPATH/bin/op15chg" ] || abort "安装包缺少守护进程 bin/op15chg"
 chmod 0755 "$MODPATH/bin/op15chg" "$MODPATH"/*.sh "$MODPATH"/bin/*.sh 2>/dev/null || abort "无法设置可执行权限"
 [ -f "$MODPATH/bin/cvchg.ko" ] && chmod 0644 "$MODPATH/bin/cvchg.ko" 2>/dev/null
+[ -f "$MODPATH/bin/uvctl.ko" ] && chmod 0644 "$MODPATH/bin/uvctl.ko" 2>/dev/null
 V=$(OP15CHG_DATA="$MODPATH/.version-check" OP15CHG_MODDIR="$MODPATH" "$MODPATH/bin/op15chg" version 2>/dev/null)
 RC=$?
 rm -rf "$MODPATH/.version-check" 2>/dev/null
@@ -78,8 +79,8 @@ if [ -f "$CONF" ]; then
   fi
 fi
 
-# 清理安装阶段停止旧进程时留下的停止标记，确保重启后开机自启正常拉起
-rm -f "$DATA/stop" 2>/dev/null
+# 清理安装阶段停止旧进程时留下的停止标记与过期 uvctl.ko 防循环守卫
+rm -f "$DATA/stop" "$DATA/.uvctl_insmod_pending" 2>/dev/null
 [ -e "$DATA/op15chg.log" ] || touch "$DATA/op15chg.log" 2>/dev/null
 ui_print "- 安装完成，重启后生效；也可运行 bin/ctl.sh start"
 ui_print "- KernelSU/APatch: WebUI；Magisk: 操作按钮打开 127.0.0.1:7892"

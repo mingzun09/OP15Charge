@@ -13,3 +13,5 @@
 0x995658e3	mutex_unlock	vmlinux	EXPORT_SYMBOL	
 0xaa615763	_raw_spin_lock_irqsave	vmlinux	EXPORT_SYMBOL	
 0x582af1c8	_raw_spin_unlock_irqrestore	vmlinux	EXPORT_SYMBOL	
+0xd0f4936b	param_ops_bool	vmlinux	EXPORT_SYMBOL	
+0xd0f4936b	param_ops_int	vmlinux	EXPORT_SYMBOL	

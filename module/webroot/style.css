@@ -804,6 +804,8 @@
   .preset-chip:active { transform: scale(0.95); }
 
   .a2-box { padding-top: 8px; border-top: 1px solid var(--line); }
+  .modeb-meta { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+  .modeb-meta .hint { margin: 8px 0 0; }
   .a2-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 8px; }
   .a2-cell { padding: 11px 12px; border-radius: 14px; background: var(--surface-soft); border: 1px solid var(--line); display: flex; flex-direction: column; gap: 3px; }
   .a2-cell span { font-size: 11px; color: var(--sub); }

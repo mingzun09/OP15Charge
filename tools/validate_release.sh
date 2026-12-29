@@ -26,5 +26,8 @@ OP15CHG_TEST_BIN="$wrapper" python3 tests/test_web_bridge.py
 if [ -f module/bin/cvchg.ko ]; then
   python3 tools/verify_ko.py module/bin/cvchg.ko kmod/op15_6.12.symvers
 fi
+if [ -f module/bin/uvctl.ko ]; then
+  python3 tools/verify_ko.py module/bin/uvctl.ko kmod/op15_6.12.symvers
+fi
 python3 -c 'from tools.build_info import verify; print(verify())'
 python3 build.py

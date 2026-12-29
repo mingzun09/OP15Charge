@@ -42,9 +42,9 @@
 - **📈 全协议 120Hz 充电曲线记录与分析**
   - 原厂充电与闭环加速均自动记录 9 列高精度 CSV（时间戳 / SOC / 单芯电压 / 实充电流 / 温度 / VBUS / 协议 / 目标电流 / 关键事件）。
   - 权威三态电源模型严格区分**未插电 / 插电快充 / 电脑 USB 慢充净耗**，彻底杜绝拔线高功耗误录或插电脑 USB 不识别的问题；支持梯形积分计算充入 `Ah` / `Wh`、估算等效容量与关键事件标柱。
-- **🔋 一加 15 专属纯用户态电池解容（`v1.1.0` 新增，独立页面）**
-  - **免 `.ko` · 零写芯片 · 100% 可逆**：移植自 [aapplle/op13-battery-unlock](https://github.com/aapplle/op13-battery-unlock) 并为一加 15（`PLK110`/`CPH2745`/`CPH2747`）深度定制；内置原生大端二进制 DTBO（顶层 6 温区 `oplus,mms_gauge/ddrc_strategy`、`deep_spec,uv_thr=2750mV`）解析与 16 项防投毒校验。
-  - **精准压制 `SUPER_ENDURANCE_MODE_VOTER`（2900mV）与 DDRC 渐进锁容**：提供 **Mode A1（自定义关机截止电压 `2750–3050mV`，零写终止电压）** 与 **Mode A2（4 路电压投票器锁回 0 循环出厂 `2750/2900mV`）**，所有投票写入记入 `.restore.journal`；带外部 `uvctl`/`uv2800` 冲突拦截、低电压安全恢复护栏、可选「禁止 1% 超级省电（`oplusdevicepolicy` XML 备份还原）」与只读 `recon` 侦察。
+- **🔋 一加 15 专属全模式电池解容（`v1.2.0` 开放独立 `uvctl.ko` Mode B）**
+  - **Mode A1 / A2（默认推荐 · 免 `.ko` · 零写芯片）**：移植自 [aapplle/op13-battery-unlock](https://github.com/aapplle/op13-battery-unlock) 并为一加 15（`PLK110`/`CPH2745`/`CPH2747`）深度定制；内置原生大端二进制 DTBO（顶层 6 温区 `oplus,mms_gauge/ddrc_strategy`、`deep_spec,uv_thr=2750mV`）解析与 16 项防投毒校验，精准压制 `SUPER_ENDURANCE_MODE_VOTER`（2900mV）与 DDRC 渐进锁容。
+  - **Mode B（可选 · 独立 6 门禁 `uvctl.ko` · ADSP QBG 深度解耦校准）**：仅在精确识别一加 15 且检测到高通 ADSP QBG（PMIC SDAM，不写外置 I2C Flash）时按需加载独立 `uvctl.ko`（默认旁路加载 `uv_bypass=1`，与 `cvchg.ko` 零冲突），内置 `.uvctl_insmod_pending` 防开机循环守卫（失败自动降级 Mode A1）、原厂 `hw_orig_mv` 自动备份、低电压恢复安全护栏（`< orig + 50mV`），切回 Mode A / 恢复原厂 / 卸载时自动回写原厂并当场 `rmmod uvctl`。
 - **🎨 ColorOS 17 专属 4 栏充电与解容 WebUI**
   - 独立 4 栏悬浮液态底栏：**实时曲线**、**控充策略**、**电池解容**（独立页面 + 独立 `unlock.js` 控制器，支持 `#unlock` 直达）、**诊断设置**；全程零 `innerHTML` 与严格 `Host/Origin/Token/CSP` 防护。
 - **🛡️ 开机稳定自启 & 免疫清后台查杀（`v1.0.1`）**
@@ -115,7 +115,8 @@ $CTL power           # 导出 /sys/class/power_supply 全节点快照
 $CTL chglog list     # 列出已记录的充电曲线 CSV 会话
 $CTL chglog read latest  # 读取最新一条充电曲线与梯形积分汇总
 $CTL unlock status   # 查看一加 15 电池解容状态 JSON（4 路投票器/DTBO/真实 FCC）
-$CTL unlock save a1 2750 1 0  # 启用 Mode A1 2750mV 关机电压并开启禁止 1% 超级省电
+$CTL unlock save a1 2750 1 0  # 启用 Mode A1 2750mV 关机电压（免 .ko）并禁止 1% 超级省电
+$CTL unlock save b 2750 1 0   # 启用 Mode B 深度校准（按需加载独立 uvctl.ko，派生 T=2600mV）
 $CTL unlock restore  # 仅恢复原厂解容参数（不影响快充温控闭环）
 $CTL unlock recon    # 导出只读脱敏硬件侦察报告
 $CTL set cvchg_enable 1  # 开启多协议恒压闭环（0 为关闭）

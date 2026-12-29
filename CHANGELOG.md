@@ -1,5 +1,18 @@
 # 变更说明
 
+## v1.2.0 · 2026-12-29
+
+新增独立 6 门禁内核模块 `uvctl.ko`，并在严格安全边界下为一加 15 开放 **Mode B（深度解耦校准）**：
+
+- **独立可逆内核模块 `kmod/uvctl.c` → `module/bin/uvctl.ko`（43 KiB）**：
+  - 仅依赖 7 个最小 GKI 6.12 符号，通过全量 **6 道离线门禁**（`vermagic`、`this_module 0x640`、双 `MODVERSIONS` CRC、22 处严格 `kCFI` 哈希、ARM64 `PAC/BTI`、`Dynamic SCS`），与 `cvchg.ko` 零符号/零 kprobe/零投票器冲突；
+  - 安全强化：默认旁路加载（`uv_bypass=1`，加载瞬间零写入）、一加 15 专属基线（`2750/2900mV`，派生下限收紧至 `2400mV`）、零硬编码指令扫描已在实机 ColorOS 17 `oplus_chg_v2.ko` 4/4 反汇编验证命中。
+- **一加 15 安全受控 Mode B 完整闭环（`rust/unlock.rs`）**：
+  - 仅精确匹配一加 15 且检测到高通 ADSP QBG（`/sys/firmware/devicetree/base/soc/pmic-glink/battery-charger/oplus,adsp_gauge`，仅写 PMIC SDAM，不写外置 I2C Flash）时开放；
+  - 带 `.uvctl_insmod_pending` 防开机循环守卫（异常自动优雅降级 Mode A1）、自动备份原厂 `hw_orig_mv`、切回 Mode A1/A2 或恢复原厂/卸载时先校验电压安全（`>= orig + 50mV`）→ 回写原厂值并回读校验 → 当场 `rmmod uvctl` 零留存。
+- **独立「电池解容」WebUI 升级支持 Mode B**：
+  - 新增 3 档模式切换（A1 / A2 / B）、`uvctl.ko` 独立状态徽标、实时派生 ADSP 终止电压 `T = 2×V_s − base` 与原厂备份/实时读回显示，以及 Mode B 启用二次确认弹层。
+
 ## v1.1.0 · 2026-12-29
 
 移植 [aapplle/op13-battery-unlock](https://github.com/aapplle/op13-battery-unlock)（`uvctl v13.0.0`）为一加 15 专属版本并完整集成至 `OP15Charge`：

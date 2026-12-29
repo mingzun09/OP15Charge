@@ -36,13 +36,14 @@ class PackagingTests(unittest.TestCase):
 
     def test_clean_module_layout(self):
         for rel in ('module.prop', 'customize.sh', 'service.sh', 'uninstall.sh', 'action.sh',
-                    'bin/ctl.sh', 'etc/config.ini', 'webroot/index.html', 'webroot/style.css',
-                    'webroot/app.js', 'webroot/unlock.js'):
+                    'bin/ctl.sh', 'bin/cvchg.ko', 'bin/uvctl.ko', 'etc/config.ini',
+                    'webroot/index.html', 'webroot/style.css', 'webroot/app.js', 'webroot/unlock.js'):
             self.assertTrue((ROOT / 'module' / rel).is_file(), rel)
         html = (ROOT / 'module/webroot/index.html').read_text(encoding='utf-8')
         self.assertNotIn('innerHTML', (ROOT / 'module/webroot/app.js').read_text(encoding='utf-8'))
         self.assertNotIn('innerHTML', (ROOT / 'module/webroot/unlock.js').read_text(encoding='utf-8'))
         self.assertIn('id="tab-unlock"', html)
+        self.assertIn('id="ulModeBDialog"', html)
         self.assertTrue(re.search(r'<dialog\b', html))
 
 

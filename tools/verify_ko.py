@@ -94,6 +94,7 @@ def main():
         print("usage: verify_ko.py <path/to/cvchg.ko> [symvers]")
         sys.exit(2)
     ko_path = sys.argv[1]
+    is_uvctl = os.path.basename(ko_path).startswith("uvctl")
     default_symvers = pathlib.Path(__file__).resolve().parent.parent / "kmod/op15_6.12.symvers"
     symvers_path = sys.argv[2] if len(sys.argv) >= 3 else str(default_symvers)
     if not os.path.exists(symvers_path):
@@ -230,8 +231,9 @@ def main():
                 checked_pre += 1
                 if not ok:
                     errors.append(f"kCFI mismatch on kprobe {fn_sym['name']}: got {hex(cw) if cw else None}")
-    if checked_pre < 7:
-        errors.append(f"expected >=7 kprobe pre_handlers checked, got {checked_pre}")
+    min_pre = 6 if is_uvctl else 7
+    if checked_pre < min_pre:
+        errors.append(f"expected >={min_pre} kprobe pre_handlers checked, got {checked_pre}")
 
     psec = by_name.get("__param")
     checked_param = 0
@@ -258,28 +260,29 @@ def main():
     if checked_param < 10:
         errors.append(f"expected >=10 param_ops callbacks checked, got {checked_param}")
 
-    # Verify /dev/cvchg_ctl file_operations open/release offsets and kCFI hashes
-    fops_sym = sym_by_name.get("cvchg_ctl_fops")
-    checked_fops = 0
-    if fops_sym:
-        fops_sec = shdrs[fops_sym["shndx"]]["name"]
-        fops_off = fops_sym["val"]
-        for ro, _, s, ad in read_relas(data, by_name, syms, fops_sec):
-            rel = ro - fops_off
-            if rel in (EXPECT_FOPS_OPEN_OFF, EXPECT_FOPS_RELEASE_OFF) and s["shndx"] != 0:
-                tval = s["val"] + ad
-                fn_sym = fn_by_loc.get((s["shndx"], tval))
-                fname = fn_sym["name"] if fn_sym else s["name"]
-                cw = cfi_word(data, shdrs, s["shndx"], tval)
-                ok = cw == EXPECT_KCFI["fops_open_release"]
-                slot = "fops.open" if rel == EXPECT_FOPS_OPEN_OFF else "fops.rel"
-                print(f"  {slot:10s} {fname:14s} cfi={hex(cw) if cw is not None else None} expect={hex(EXPECT_KCFI['fops_open_release'])} {'OK' if ok else 'FAIL'}")
-                add_target(fname, s["shndx"], tval)
-                checked_fops += 1
-                if not ok:
-                    errors.append(f"kCFI mismatch on {slot} {fname}: got {hex(cw) if cw else None}")
-    if checked_fops != 2:
-        errors.append(f"expected cvchg_ctl_fops open(+0x68)/release(+0x78) verified, got {checked_fops}")
+    # Verify /dev/cvchg_ctl file_operations open/release offsets and kCFI hashes (cvchg.ko only)
+    if not is_uvctl:
+        fops_sym = sym_by_name.get("cvchg_ctl_fops")
+        checked_fops = 0
+        if fops_sym:
+            fops_sec = shdrs[fops_sym["shndx"]]["name"]
+            fops_off = fops_sym["val"]
+            for ro, _, s, ad in read_relas(data, by_name, syms, fops_sec):
+                rel = ro - fops_off
+                if rel in (EXPECT_FOPS_OPEN_OFF, EXPECT_FOPS_RELEASE_OFF) and s["shndx"] != 0:
+                    tval = s["val"] + ad
+                    fn_sym = fn_by_loc.get((s["shndx"], tval))
+                    fname = fn_sym["name"] if fn_sym else s["name"]
+                    cw = cfi_word(data, shdrs, s["shndx"], tval)
+                    ok = cw == EXPECT_KCFI["fops_open_release"]
+                    slot = "fops.open" if rel == EXPECT_FOPS_OPEN_OFF else "fops.rel"
+                    print(f"  {slot:10s} {fname:14s} cfi={hex(cw) if cw is not None else None} expect={hex(EXPECT_KCFI['fops_open_release'])} {'OK' if ok else 'FAIL'}")
+                    add_target(fname, s["shndx"], tval)
+                    checked_fops += 1
+                    if not ok:
+                        errors.append(f"kCFI mismatch on {slot} {fname}: got {hex(cw) if cw else None}")
+        if checked_fops != 2:
+            errors.append(f"expected cvchg_ctl_fops open(+0x68)/release(+0x78) verified, got {checked_fops}")
 
     # Gate 5: Check ARM64 PAC/BTI prologue on EVERY indirect call target
     # Note: OP15 GKI 6.12 has CONFIG_ARM64_PTR_AUTH_KERNEL=y, CONFIG_ARM64_BTI_KERNEL=n;
@@ -295,15 +298,21 @@ def main():
             continue
         fn_sym = fn_by_loc.get((shndx, val))
         sz = fn_sym["size"] if fn_sym else 0
-        is_pure_leaf = sz >= 4 and sz <= 128
+        # Under CONFIG_ARM64_PTR_AUTH_KERNEL=y (-msign-return-address=non-leaf) with BTI=n,
+        # clang legitimately omits paciasp for functions that never modify/spill LR (no BL/BLR and no x30 store).
+        is_pure_leaf = 4 <= sz <= 512
         if is_pure_leaf:
             for off in range(0, sz, 4):
                 w = struct.unpack_from("<I", data, sec["offset"] + val + off)[0]
-                if (w & 0xFC000000) == 0x94000000 or (w & 0xFFFFFC1F) == 0xD63F0000:
+                is_bl = (w & 0xFC000000) == 0x94000000
+                is_blr = (w & 0xFFFFFC1F) == 0xD63F0000
+                # stp x?, x30, [sp, ...] (bit31=1, bit29..27=101, bit22=0, Rt2=30)
+                is_stp_lr = (w & 0xFE407C00) == 0xA8007800
+                if is_bl or is_blr or is_stp_lr:
                     is_pure_leaf = False
                     break
         if is_pure_leaf:
-            print(f"  leaf {fname}: size={sz}B (no BL/LR-spill, pac-ret exempt) OK")
+            print(f"  leaf {fname}: size={sz}B (no BL/BLR/LR-spill, pac-ret exempt) OK")
         else:
             print(f"  FAIL {fname}: entry={hex(entry)}")
             errors.append(f"missing PAC/BTI prologue on non-leaf {fname}: {hex(entry)}")

@@ -1121,6 +1121,90 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(r_blk.returncode, 1)
         self.assertIn("冲突", json.loads(r_blk.stdout)["error"])
 
+    def test_26_op15_unlock_mode_b_uvctl_ko_lowvolt_guard_and_degrade(self):
+        """OnePlus 15 Mode B: ADSP QBG gate, graceful degrade when uvctl.ko unavailable, derived T=2600mV write, low-volt exit guard, and clean restore."""
+        import json
+        vot = self.fake.proc / "oplus-votable"
+        for name, st_txt in (
+            ("GAUGE_SHUTDOWN_VOLTAGE", "GAUGE_SHUTDOWN_VOLTAGE: SUPER_ENDURANCE_MODE_VOTER: en=1 v=2900\nGAUGE_SHUTDOWN_VOLTAGE: effective=SUPER_ENDURANCE_MODE_VOTER type=Max v=2900\n"),
+            ("TARGET_SHUTDOWN_VOLTAGE", "TARGET_SHUTDOWN_VOLTAGE: effective=DEEP_COUNT_VOTER type=Max v=2750\n"),
+            ("GAUGE_TERM_VOLTAGE", "GAUGE_TERM_VOLTAGE: DEEP_COUNT_VOTER: en=1 v=2900\nGAUGE_TERM_VOLTAGE: effective=DEEP_COUNT_VOTER type=Max v=2900\n"),
+            ("TARGET_TERM_VOLTAGE", "TARGET_TERM_VOLTAGE: effective=DEEP_COUNT_VOTER type=Max v=2900\n"),
+        ):
+            write_text(vot / name / "force_active", "0\n", mode=0o444)
+            write_text(vot / name / "force_val", "0\n", mode=0o644)
+            write_text(vot / name / "status", st_txt)
+
+        ob = self.fake.sys / "class/oplus_chg/battery"
+        oc_virt = self.fake.sys / "devices/virtual/oplus_chg/common"
+        write_text(ob / "battery_type", "silicon_1\n")
+        write_text(ob / "vbat_uv", "2900\n")
+        write_text(ob / "battery_cc", "306\n")
+        write_text(oc_virt / "deep_dischg_counts", "52\n")
+        write_text(oc_virt / "deep_dischg_count_cali", "0\n")
+
+        ddrc = self.fake.sys / "firmware/devicetree/base/soc/oplus,mms_gauge/ddrc_strategy"
+        (ddrc / "strategy_ratio_range_min").mkdir(parents=True, exist_ok=True)
+        write_u32_be(ddrc.parent / "deep_spec,uv_thr", [2750])
+        write_u32_be(ddrc / "oplus,ratio_range", [20, 30, 50, 70, 90])
+        (ddrc / "oplus,temp_range").write_bytes(b"".join(struct.pack(">i", x) for x in (-100, 0, 100, 200, 350)))
+        write_u32_be(ddrc / "strategy_ratio_range_min/strategy_temp_4", [0, 2750, 2900, 0])
+        (self.fake.sys / "firmware/devicetree/base/soc/pmic-glink/battery-charger/oplus,adsp_gauge").mkdir(parents=True, exist_ok=True)
+
+        mod_root = self.tmp / "adb_modules"
+        mod_root.mkdir(parents=True, exist_ok=True)
+        self.env["OP15CHG_UNLOCK_MODEL"] = "PLK110"
+        self.env["OP15CHG_UNLOCK_DRY_RUN"] = "1"
+        self.env["OP15CHG_MODULES_ROOT"] = str(mod_root)
+
+        self.start_daemon()
+        # 1. Without loaded uvctl.ko -> Mode B gracefully degrades to Mode A1 with explicit degraded_reason
+        st_deg = json.loads(self.cli("unlock", "save", "b", "2750", "0", "0"))
+        self.assertTrue(st_deg["ok"])
+        self.assertEqual(st_deg["state"]["active_mode"], "a1")
+        self.assertNotEqual(st_deg["state"]["degraded_reason"], "")
+        self.assertEqual(self.vot_active("GAUGE_SHUTDOWN_VOLTAGE"), "1")
+
+        # 2. Simulate loaded standalone uvctl.ko -> Mode B engages cleanly, clears user force_active, writes derived T=2600mV
+        uk = self.fake.sys / "module/uvctl/parameters"
+        for pname, pval in (("uv_base_mv", "2900\n"), ("uv_target_mv", "2750\n"), ("uv_term_mv", "2600\n"),
+                            ("resume", "0\n"), ("uv_apply", "1\n"), ("adsp_read", "2900\n"), ("adsp_write", "0\n")):
+            write_text(uk / pname, pval)
+        st_b = json.loads(self.cli("unlock", "save", "b", "2750", "0", "0"))
+        self.assertTrue(st_b["ok"])
+        self.assertEqual(st_b["state"]["active_mode"], "b")
+        self.assertTrue(st_b["state"]["ko_loaded"])
+        self.assertTrue(st_b["state"]["hw_dirty"])
+        self.assertEqual(st_b["state"]["hw_orig_mv"], 2900)
+        self.assertEqual(st_b["state"]["hw_written_mv"], 2600)
+        self.assertEqual(self.vot_active("GAUGE_SHUTDOWN_VOLTAGE"), "0")
+        self.assertEqual(read_text(uk / "resume"), "1")
+        self.assertEqual(read_text(uk / "adsp_write"), "2600")
+
+        # 3. Low battery voltage (2920mV < 2900+50) blocks both Mode B->A1 switch AND unlock restore without corrupting config
+        write_text(self.fake.sys / "class/power_supply/battery/voltage_now", "2920000\n")
+        r_sw = subprocess.run([self.bin, "unlock", "save", "a1", "2750", "0", "0"], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(r_sw.returncode, 1)
+        self.assertFalse(json.loads(r_sw.stdout)["ok"])
+        r_rst = subprocess.run([self.bin, "unlock", "restore"], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(r_rst.returncode, 1)
+        self.assertEqual(json.loads(r_rst.stdout)["code"], "restore_blocked")
+        self.assertTrue(json.loads(self.cli("unlock", "status"))["state"]["hw_dirty"])
+
+        # 4. Charge to safe 4100mV -> Mode B->A1 writes back 2900mV, disables resume=0, establishes Mode A1 guard
+        write_text(self.fake.sys / "class/power_supply/battery/voltage_now", "4100000\n")
+        st_a1 = json.loads(self.cli("unlock", "save", "a1", "2750", "0", "0"))
+        self.assertEqual(st_a1["state"]["active_mode"], "a1")
+        self.assertFalse(st_a1["state"]["hw_dirty"])
+        self.assertEqual(read_text(uk / "resume"), "0")
+        self.assertEqual(read_text(uk / "adsp_write"), "2900")
+        self.assertEqual(self.vot_active("GAUGE_SHUTDOWN_VOLTAGE"), "1")
+
+        # 5. Final restore clears everything
+        st_end = json.loads(self.cli("unlock", "restore"))
+        self.assertEqual(st_end["state"]["active_mode"], "factory")
+        self.assertEqual(self.vot_active("GAUGE_SHUTDOWN_VOLTAGE"), "0")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

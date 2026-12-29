@@ -8,8 +8,8 @@
 
 use std::time::Instant;
 
-pub const APP_VER: &str = "v1.1.0";
-pub const APP_VC: i32 = 10100;
+pub const APP_VER: &str = "v1.2.0";
+pub const APP_VC: i32 = 10200;
 
 // ------------------------------------------------------------------- 路径 ----
 #[derive(Default, Clone)]

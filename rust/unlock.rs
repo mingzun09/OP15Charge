@@ -36,7 +36,9 @@ pub const ALL_VOLTAGE_VOTABLES: [&str; 4] = [
 ];
 
 pub const POLICY_KEY: &str = "oplus_diable_super_power_saving_mode";
+const RESCUE_PENDING_PATH: &str = "/data/adb/.op15chg_unlock_pending_restore";
 const UNLOCK_LOG_MAX_BYTES: u64 = 256 * 1024;
+const UV_TERM_MV_FLOOR: i32 = 2400;
 
 // 一加 15（PLK110 / CPH2745 / CPH2747 / OP60FFL1）实测 DTBO 安全基线
 const OP15_UV_THR_MV: i32 = 2750;
@@ -73,8 +75,9 @@ const TEMP_NAMES_6: [&str; 6] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnlockMode {
-    ShutdownOnly, // a1: 纯用户态改关机电压（零写电量计终止电压）
-    DdrcZero,     // a2: 4 路投票器锁定 0 循环出厂基准
+    ShutdownOnly, // a1: 纯用户态改关机电压（免 .ko、零写电量计终止电压）
+    DdrcZero,     // a2: 4 路投票器锁定 0 循环出厂基准（免 .ko）
+    DeepCalib,    // b : 一加 15 ADSP QBG 专属，按需加载独立 uvctl.ko 深度解耦校准
 }
 
 impl UnlockMode {
@@ -82,6 +85,7 @@ impl UnlockMode {
         match self {
             UnlockMode::ShutdownOnly => "a1",
             UnlockMode::DdrcZero => "a2",
+            UnlockMode::DeepCalib => "b",
         }
     }
 
@@ -89,6 +93,7 @@ impl UnlockMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "a1" | "shutdown" | "shutdown_only" => Some(UnlockMode::ShutdownOnly),
             "a2" | "ddrc_zero" | "ddrc-zero" => Some(UnlockMode::DdrcZero),
+            "b" | "deep" | "deep_calib" | "calib" => Some(UnlockMode::DeepCalib),
             _ => None,
         }
     }
@@ -96,6 +101,16 @@ impl UnlockMode {
     pub fn from_str_loose(s: &str) -> Self {
         Self::from_str_strict(s).unwrap_or(UnlockMode::ShutdownOnly)
     }
+}
+
+/// 一加 15 Mode B 派生学习终止电压 T = 2*V_s - base（安全下限收紧至 2400mV，一加 15 base=2900 -> 2750=>2600mV）
+pub fn derive_term_mv(vs: i32, base_mv: i32) -> i32 {
+    let t = if base_mv > 0 && vs < base_mv {
+        2 * vs - base_mv
+    } else {
+        vs
+    };
+    t.clamp(UV_TERM_MV_FLOOR, 4500)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -126,7 +141,11 @@ impl PolicyOrigState {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnlockPersist {
-    pub active_mode: String, // "factory" | "a1" | "a2" | "blocked"
+    pub active_mode: String, // "factory" | "a1" | "a2" | "b" | "blocked"
+    pub hw_dirty: bool,
+    pub hw_orig_mv: i32,
+    pub hw_written_mv: i32,
+    pub degraded_reason: String,
     pub policy_orig: PolicyOrigState,
     pub policy_applied: bool,
     pub last_result: String,
@@ -147,6 +166,10 @@ impl UnlockPersist {
                 let (k, v) = (k.trim(), v.trim());
                 match k {
                     "active_mode" => s.active_mode = v.to_string(),
+                    "hw_dirty" => s.hw_dirty = v == "1",
+                    "hw_orig_mv" => s.hw_orig_mv = v.parse::<i32>().unwrap_or(0),
+                    "hw_written_mv" => s.hw_written_mv = v.parse::<i32>().unwrap_or(0),
+                    "degraded_reason" => s.degraded_reason = v.to_string(),
                     "policy_orig" => s.policy_orig = PolicyOrigState::from_str_loose(v),
                     "policy_applied" => s.policy_applied = v == "1",
                     "last_result" => s.last_result = v.to_string(),
@@ -164,12 +187,20 @@ impl UnlockPersist {
         let body = format!(
             "# OP15Charge unlock runtime state\n\
              active_mode={}\n\
+             hw_dirty={}\n\
+             hw_orig_mv={}\n\
+             hw_written_mv={}\n\
+             degraded_reason={}\n\
              policy_orig={}\n\
              policy_applied={}\n\
              last_result={}\n\
              last_error={}\n\
              last_ts={}\n",
             clean(&self.active_mode),
+            if self.hw_dirty { 1 } else { 0 },
+            self.hw_orig_mv,
+            self.hw_written_mv,
+            clean(&self.degraded_reason),
             self.policy_orig.as_str(),
             if self.policy_applied { 1 } else { 0 },
             clean(&self.last_result),
@@ -245,6 +276,9 @@ pub struct UnlockDevice {
     pub slider_min_mv: i32,
     pub slider_max_mv: i32,
     pub default_target_mv: i32,
+    pub allow_mode_b: bool,
+    pub derive_base_mv: i32,
+    pub ko_exists: bool,
     pub dt_spec: Option<DtSpec>,
 }
 
@@ -309,6 +343,29 @@ fn vot_dir() -> PathBuf {
 
 fn dt_mms_gauge_dir() -> PathBuf {
     PathBuf::from(format!("{}/firmware/devicetree/base/soc/oplus,mms_gauge", st().p.sys))
+}
+
+fn dt_adsp_gauge_dir() -> PathBuf {
+    PathBuf::from(format!(
+        "{}/firmware/devicetree/base/soc/pmic-glink/battery-charger/oplus,adsp_gauge",
+        st().p.sys
+    ))
+}
+
+fn uvctl_ko_param_dir() -> PathBuf {
+    PathBuf::from(format!("{}/module/uvctl/parameters", st().p.sys))
+}
+
+pub fn uvctl_ko_loaded() -> bool {
+    uvctl_ko_param_dir().is_dir()
+}
+
+fn uvctl_ko_path() -> PathBuf {
+    PathBuf::from(format!("{}/bin/uvctl.ko", st().p.moddir))
+}
+
+fn uvctl_ko_guard_file() -> PathBuf {
+    PathBuf::from(format!("{}/.uvctl_insmod_pending", st().p.data))
 }
 
 fn oplus_batt_dir() -> PathBuf {
@@ -728,10 +785,9 @@ fn detect_conflict_module() -> String {
         }
     }
     let sys_mod = PathBuf::from(format!("{}/module", st().p.sys));
-    for kmod in ["uvctl", "uv2800"] {
-        if sys_mod.join(kmod).is_dir() {
-            return format!("kmod:{}", kmod);
-        }
+    // 仅拦截旧版外部 uv2800 内核模块；/sys/module/uvctl 由本模块按需加载并管理
+    if sys_mod.join("uv2800").is_dir() {
+        return "kmod:uv2800".into();
     }
     String::new()
 }
@@ -802,6 +858,8 @@ pub fn resolve_device() -> UnlockDevice {
     let system_version = read_system_version();
     let dt_spec = cached_dt_spec();
     let has_vot = vot_dir().join(VOT_GAUGE_SHUTDOWN).is_dir();
+    let has_adsp_gauge = dt_adsp_gauge_dir().is_dir();
+    let ko_exists = uvctl_ko_path().is_file();
     let conflict = detect_conflict_module();
 
     if let Some(disp) = is_op15_sku(&model, &device_code) {
@@ -817,6 +875,13 @@ pub fn resolve_device() -> UnlockDevice {
         } else if !has_vot {
             blocked = "未检测到 /proc/oplus-votable/GAUGE_SHUTDOWN_VOLTAGE，当前内核充电栈不可用".into();
         }
+        // 仅在精确匹配一加 15 且检测到高通 ADSP QBG 节点（绝非外置 I2C Flash 电量计）时开放 Mode B
+        let allow_b = blocked.is_empty() && has_adsp_gauge;
+        let derive_base = if allow_b {
+            if (2700..=3300).contains(&f1) { f1 } else { OP15_FRESH_VBAT1_MV }
+        } else {
+            0
+        };
         return UnlockDevice {
             model: if model.is_empty() { "PLK110".into() } else { model },
             device_code,
@@ -833,11 +898,14 @@ pub fn resolve_device() -> UnlockDevice {
             slider_min_mv: smin,
             slider_max_mv: smax,
             default_target_mv: def,
+            allow_mode_b: allow_b,
+            derive_base_mv: derive_base,
+            ko_exists,
             dt_spec,
         };
     }
 
-    // 非一加 15 防御性处理：无 votable 或无合法 DTBO ddrc_strategy 一律 fail-closed
+    // 非一加 15 防御性处理：绝不开放 Mode B，无 votable 或无合法 DTBO ddrc_strategy 一律 fail-closed
     let model_norm = if model.is_empty() { "unknown".to_string() } else { model.clone() };
     if !conflict.is_empty() {
         return UnlockDevice {
@@ -856,6 +924,9 @@ pub fn resolve_device() -> UnlockDevice {
             slider_min_mv: OP15_SLIDER_MIN_MV,
             slider_max_mv: OP15_SLIDER_MAX_MV,
             default_target_mv: OP15_DEFAULT_TARGET_MV,
+            allow_mode_b: false,
+            derive_base_mv: 0,
+            ko_exists,
             dt_spec,
         };
     }
@@ -881,6 +952,9 @@ pub fn resolve_device() -> UnlockDevice {
                 slider_min_mv: smin,
                 slider_max_mv: smax,
                 default_target_mv: def,
+                allow_mode_b: false,
+                derive_base_mv: 0,
+                ko_exists,
                 dt_spec: Some(spec),
             };
         }
@@ -906,6 +980,9 @@ pub fn resolve_device() -> UnlockDevice {
         slider_min_mv: OP15_SLIDER_MIN_MV,
         slider_max_mv: OP15_SLIDER_MAX_MV,
         default_target_mv: OP15_DEFAULT_TARGET_MV,
+        allow_mode_b: false,
+        derive_base_mv: 0,
+        ko_exists,
         dt_spec: None,
     }
 }
@@ -1410,6 +1487,215 @@ fn check_voltage_safe_for_raise(target_orig_mv: i32, force_low_volt: bool) -> Re
     Ok(())
 }
 
+// ------------------------------------------ 独立 uvctl.ko 生命周期与 Mode B ----
+fn ko_guard_signature(ko_path: &Path, osrel: &str) -> String {
+    let meta = fs::metadata(ko_path).ok();
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{}:{}:{}", len, mtime, osrel.trim())
+}
+
+fn should_skip_uvctl_insmod(guard_file: &Path, sig: &str) -> bool {
+    !sig.is_empty() && read_trimmed_p(guard_file).map(|prev| !prev.is_empty() && prev == sig).unwrap_or(false)
+}
+
+fn ko_adsp_read() -> Option<i32> {
+    let p = uvctl_ko_param_dir().join("adsp_read");
+    if !p.exists() {
+        return None;
+    }
+    if !dry_run() {
+        fs::write(&p, "1\n").ok()?;
+    }
+    read_i32_p(&p).filter(|&v| (UV_TERM_MV_FLOOR..=4500).contains(&v))
+}
+
+fn ko_adsp_write(mv: i32) -> Result<Option<i32>, String> {
+    if !(UV_TERM_MV_FLOOR..=4500).contains(&mv) {
+        return Err(format!("adsp_write 数值越界: {} mV", mv));
+    }
+    let p = uvctl_ko_param_dir().join("adsp_write");
+    if !p.exists() {
+        return Err("uvctl.ko adsp_write 参数不可用".into());
+    }
+    fs::write(&p, format!("{}\n", mv)).map_err(|e| format!("写入 adsp_write={} 失败: {}", mv, e))?;
+    if dry_run() {
+        let _ = fs::write(uvctl_ko_param_dir().join("adsp_read"), format!("{}\n", mv));
+        return Ok(Some(mv));
+    }
+    Ok(ko_adsp_read())
+}
+
+fn trigger_ddrc_dev_capture() -> bool {
+    if dry_run() {
+        return true;
+    }
+    let p = oplus_common_dir().join("deep_dischg_counts");
+    if let Some(cur) = read_i64_p(&p) {
+        return fs::write(&p, format!("{}\n", cur)).is_ok();
+    }
+    false
+}
+
+fn import_rescue_pending(pst: &mut UnlockPersist) {
+    if dry_run() {
+        return;
+    }
+    let rescue = Path::new(RESCUE_PENDING_PATH);
+    if rescue.is_file() {
+        if let Some(mv) = read_i32_p(rescue) {
+            if (UV_TERM_MV_FLOOR..=4500).contains(&mv) {
+                pst.hw_dirty = true;
+                if pst.hw_orig_mv < UV_TERM_MV_FLOOR {
+                    pst.hw_orig_mv = mv;
+                }
+                append_unlock_log(&format!("接管上次未完成硬件恢复原厂值: {} mV", mv));
+            }
+        }
+    }
+}
+
+fn resolve_factory_orig_mv(dev: &UnlockDevice, pst: &UnlockPersist) -> Option<i32> {
+    let dt_min = dev.dt_spec.as_ref().map(|s| s.table_min_v1_mv).unwrap_or(UV_TERM_MV_FLOOR);
+    let floor = if dev.fresh_vbat1_mv >= UV_TERM_MV_FLOOR {
+        dt_min.min(dev.fresh_vbat1_mv)
+    } else {
+        dt_min
+    }
+    .max(UV_TERM_MV_FLOOR);
+
+    if pst.hw_orig_mv >= floor && pst.hw_orig_mv <= 4500 {
+        return Some(pst.hw_orig_mv);
+    }
+    eval_live_ddrc(dev.dt_spec.as_ref())
+        .map(|e| e.vbat1_mv)
+        .filter(|&v| (UV_TERM_MV_FLOOR..=4500).contains(&v))
+        .or_else(|| (dev.fresh_vbat1_mv >= UV_TERM_MV_FLOOR).then_some(dev.fresh_vbat1_mv))
+}
+
+fn try_load_uvctl_ko(dev: &UnlockDevice) -> Result<(), String> {
+    if uvctl_ko_loaded() {
+        return Ok(());
+    }
+    if !dev.allow_mode_b {
+        return Err("device_not_whitelisted_for_mode_b".into());
+    }
+    let ko_path = uvctl_ko_path();
+    if !ko_path.is_file() {
+        return Err(format!("uvctl_ko_missing({})", ko_path.display()));
+    }
+    let guard_file = uvctl_ko_guard_file();
+    let sig = ko_guard_signature(&ko_path, &dev.osrelease);
+    if should_skip_uvctl_insmod(&guard_file, &sig) {
+        append_unlock_log(&format!("防开机循环守卫已拦截重复 insmod ({})", sig));
+        return Err("insmod_crash_guarded".into());
+    }
+    if dry_run() {
+        return Err("uvctl_ko_not_loaded_in_sandbox".into());
+    }
+    if !Path::new("/sys/module/oplus_chg_v2").is_dir() {
+        return Err("oplus_chg_v2_not_ready".into());
+    }
+    let _ = write_atomic(&guard_file.to_string_lossy(), format!("{}\n", sig).as_bytes(), true);
+    let status = Command::new(find_cmd("insmod"))
+        .arg(&ko_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = fs::remove_file(&guard_file);
+
+    match status {
+        Ok(s) if s.success() && uvctl_ko_loaded() => {
+            append_unlock_log(&format!("按需加载独立内核模块 uvctl.ko 成功（{}）", ko_path.display()));
+            Ok(())
+        }
+        Ok(s) => Err(format!("uvctl_insmod_failed(rc={:?})", s.code())),
+        Err(e) => Err(format!("uvctl_insmod_exec_failed({})", e)),
+    }
+}
+
+fn unload_uvctl_ko() {
+    if !uvctl_ko_loaded() {
+        return;
+    }
+    let _ = fs::write(uvctl_ko_param_dir().join("resume"), "0\n");
+    if dry_run() {
+        return;
+    }
+    let ok = Command::new(find_cmd("rmmod"))
+        .arg("uvctl")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok && !uvctl_ko_loaded() {
+        append_unlock_log("已安全卸载独立内核模块 uvctl.ko（零内核模块留存）");
+    } else if !uvctl_ko_loaded() {
+        append_unlock_log("uvctl.ko 已卸载");
+    } else {
+        append_unlock_log("uvctl.ko 暂无法 rmmod（已通过 resume=0 旁路并清空全部投票覆写）");
+    }
+}
+
+fn try_restore_hardware_term_volt(
+    dev: &UnlockDevice,
+    pst: &mut UnlockPersist,
+    force_low_volt: bool,
+) -> Result<bool, String> {
+    if !pst.hw_dirty {
+        return Ok(false);
+    }
+    let orig = resolve_factory_orig_mv(dev, pst)
+        .ok_or_else(|| "无法计算原厂终止电压基准，拒绝写回".to_string())?;
+    check_voltage_safe_for_raise(orig, force_low_volt)?;
+
+    // 路径 1：uvctl.ko 已加载 -> 先置 resume=0，再经 adsp_write 写回原厂值并回读校验
+    if uvctl_ko_loaded() {
+        fs::write(uvctl_ko_param_dir().join("resume"), "0\n")
+            .map_err(|e| format!("置位 uvctl resume=0 失败: {}", e))?;
+        if ko_adsp_read().is_none() {
+            trigger_ddrc_dev_capture();
+            if !dry_run() {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+        if let Ok(rb) = ko_adsp_write(orig) {
+            if rb == Some(orig) {
+                pst.hw_dirty = false;
+                pst.hw_written_mv = 0;
+                if !dry_run() {
+                    let _ = fs::remove_file(RESCUE_PENDING_PATH);
+                }
+                append_unlock_log(&format!("已通过 uvctl.ko 安全回写原厂终止电压 {} mV（校验一致）", orig));
+                return Ok(true);
+            }
+        }
+    }
+
+    // 路径 2：纯用户态原生 GAUGE_TERM_VOLTAGE 回调写回原厂值
+    if vot_dir().join(VOT_GAUGE_TERM).is_dir() && vot_force_set(VOT_GAUGE_TERM, orig)? {
+        if !dry_run() {
+            std::thread::sleep(Duration::from_millis(600));
+        }
+        let _ = vot_force_clear(VOT_GAUGE_TERM);
+        pst.hw_dirty = false;
+        pst.hw_written_mv = 0;
+        if !dry_run() {
+            let _ = fs::remove_file(RESCUE_PENDING_PATH);
+        }
+        append_unlock_log(&format!("已通过原生 GAUGE_TERM_VOLTAGE 写回原厂终止电压 {} mV", orig));
+        return Ok(true);
+    }
+
+    Err("缺少可用的硬件终止电压恢复通道".into())
+}
+
 // ------------------------------------------------ 核心应用与恢复状态机 ----
 fn sync_runtime_cache(pst: &UnlockPersist) {
     st().unlock.active_mode = pst.active_mode.clone();
@@ -1421,6 +1707,7 @@ pub fn apply_current() -> Result<String, String> {
     let dev = resolve_device();
     let st_path = unlock_state_file();
     let mut pst = UnlockPersist::load(&st_path);
+    import_rescue_pending(&mut pst);
     let enable_global = st().c.enable != 0;
     let u_en = st().c.unlock_enable != 0;
 
@@ -1430,7 +1717,9 @@ pub fn apply_current() -> Result<String, String> {
 
     if !dev.supported {
         let _ = clear_all_voltage_votables();
+        unload_uvctl_ko();
         pst.active_mode = "blocked".into();
+        pst.degraded_reason = dev.blocked_reason.clone();
         pst.last_error = dev.blocked_reason.clone();
         pst.last_result = "拒绝应用：设备不满足安全门禁".into();
         pst.last_ts = now_s();
@@ -1440,13 +1729,33 @@ pub fn apply_current() -> Result<String, String> {
         return Err(dev.blocked_reason);
     }
 
-    let mode = UnlockMode::from_str_loose(&st().c.unlock_mode);
+    let req_mode = UnlockMode::from_str_loose(&st().c.unlock_mode);
     let target_mv = st().c.unlock_target_mv.clamp(dev.slider_min_mv, dev.slider_max_mv);
+    pst.degraded_reason.clear();
 
-    match mode {
+    let effective_mode = match req_mode {
+        UnlockMode::DeepCalib => {
+            if !dev.allow_mode_b {
+                pst.degraded_reason = "device_not_whitelisted_for_mode_b".into();
+                append_unlock_log("当前设备未命中一加 15 ADSP QBG 白名单，自动优雅降级至 Mode A1");
+                UnlockMode::ShutdownOnly
+            } else if let Err(e) = try_load_uvctl_ko(&dev) {
+                pst.degraded_reason = e.clone();
+                append_unlock_log(&format!("uvctl.ko 加载失败（{}），自动优雅降级至 Mode A1", e));
+                UnlockMode::ShutdownOnly
+            } else {
+                UnlockMode::DeepCalib
+            }
+        }
+        other => other,
+    };
+
+    match effective_mode {
         UnlockMode::ShutdownOnly => {
-            // 若从 Mode A2 切换回 Mode A1，需校验释放 GAUGE_TERM_VOLTAGE 时的低电压安全门槛
-            if pst.active_mode == "a2" {
+            if pst.hw_dirty {
+                try_restore_hardware_term_volt(&dev, &mut pst, false)?;
+                pst.save(&st_path);
+            } else if pst.active_mode == "a2" {
                 let snap = read_votable_status(VOT_GAUGE_TERM);
                 let orig_term = snap
                     .deep_count_val
@@ -1456,31 +1765,147 @@ pub fn apply_current() -> Result<String, String> {
                     check_voltage_safe_for_raise(orig_term, false)?;
                 }
             }
+            // 先建立用户态关机保护再卸载 uvctl.ko，确保卸载瞬间关机门槛不跳升
             if !vot_force_set(VOT_GAUGE_SHUTDOWN, target_mv)? {
                 return Err("GAUGE_SHUTDOWN_VOLTAGE 投票器不可用".into());
             }
             let _ = vot_force_set(VOT_TARGET_SHUTDOWN, target_mv);
+            unload_uvctl_ko();
             // Mode A1 严格释放 TERM 投票，确保零写入电量计终止电压
             let _ = vot_force_clear(VOT_GAUGE_TERM);
             let _ = vot_force_clear(VOT_TARGET_TERM);
             pst.active_mode = "a1".into();
-            pst.last_result = format!("Mode A1 已生效：关机门槛 {} mV（零写芯片）", target_mv);
+            pst.last_result = if pst.degraded_reason.is_empty() {
+                format!("Mode A1 已生效：关机门槛 {} mV（零写芯片）", target_mv)
+            } else {
+                format!("Mode B 已自动降级为 Mode A1：关机门槛 {} mV（原因：{}）", target_mv, pst.degraded_reason)
+            };
             pst.last_error.clear();
             append_unlock_log(&pst.last_result);
         }
         UnlockMode::DdrcZero => {
+            if pst.hw_dirty {
+                try_restore_hardware_term_volt(&dev, &mut pst, false)?;
+                pst.save(&st_path);
+            }
             let v0 = dev.fresh_vbat0_mv;
             let v1 = dev.fresh_vbat1_mv;
             if !vot_force_set(VOT_GAUGE_SHUTDOWN, v0)? {
                 return Err("GAUGE_SHUTDOWN_VOLTAGE 投票器不可用".into());
             }
             let _ = vot_force_set(VOT_TARGET_SHUTDOWN, v0);
+            unload_uvctl_ko();
             if !vot_force_set(VOT_GAUGE_TERM, v1)? {
                 return Err("GAUGE_TERM_VOLTAGE 投票器不可用".into());
             }
             let _ = vot_force_set(VOT_TARGET_TERM, v1);
             pst.active_mode = "a2".into();
             pst.last_result = format!("Mode A2 已生效：锁定 0 循环出厂档 {}/{} mV", v0, v1);
+            pst.last_error.clear();
+            append_unlock_log(&pst.last_result);
+        }
+        UnlockMode::DeepCalib => {
+            // 先清除 /proc/oplus-votable 的 force_active，避免遮蔽 uvctl.ko 的 vote_override("UVCTL")
+            let _ = clear_all_voltage_votables();
+            let base = dev.derive_base_mv;
+            let term = derive_term_mv(target_mv, base);
+            let kdir = uvctl_ko_param_dir();
+
+            fs::write(kdir.join("uv_base_mv"), format!("{}\n", base))
+                .map_err(|e| format!("写入 uv_base_mv 失败: {}", e))?;
+            fs::write(kdir.join("uv_target_mv"), format!("{}\n", target_mv))
+                .map_err(|e| format!("写入 uv_target_mv 失败: {}", e))?;
+
+            // 黄金顺序：在 resume=1 激活覆写前（uv_bypass=1 旁路态）先捕获 uv_dev 读取纯净原厂 ADSP 终止电压
+            if pst.hw_orig_mv < UV_TERM_MV_FLOOR {
+                let mut orig_hw = ko_adsp_read();
+                if orig_hw.is_none() {
+                    trigger_ddrc_dev_capture();
+                    if !dry_run() {
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                    orig_hw = ko_adsp_read();
+                }
+                if let Some(ohw) = orig_hw {
+                    if ohw >= dev.fresh_vbat1_mv {
+                        pst.hw_orig_mv = ohw;
+                        pst.save(&st_path);
+                    }
+                }
+            }
+
+            fs::write(kdir.join("resume"), "1\n")
+                .map_err(|e| format!("激活 uvctl resume=1 失败: {}", e))?;
+
+            let mut cur_hw = ko_adsp_read();
+            if cur_hw.is_none() {
+                trigger_ddrc_dev_capture();
+                let tries = if dry_run() { 1 } else { 8 };
+                for _ in 0..tries {
+                    if !dry_run() {
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    cur_hw = ko_adsp_read();
+                    if cur_hw.is_some() {
+                        break;
+                    }
+                }
+            }
+            if let Some(hw) = cur_hw {
+                if pst.hw_orig_mv < UV_TERM_MV_FLOOR {
+                    if hw >= dev.fresh_vbat1_mv {
+                        pst.hw_orig_mv = hw;
+                    } else if let Some(dt_orig) = resolve_factory_orig_mv(&dev, &pst) {
+                        pst.hw_orig_mv = dt_orig;
+                    }
+                    pst.save(&st_path);
+                }
+                if hw != term {
+                    match ko_adsp_write(term) {
+                        Ok(rb) => {
+                            pst.hw_dirty = true;
+                            pst.hw_written_mv = term;
+                            pst.save(&st_path);
+                            append_unlock_log(&format!(
+                                "Mode B 写入 ADSP QBG deep_term_volt: {} -> {} mV (readback={:?})",
+                                hw, term, rb
+                            ));
+                        }
+                        Err(e) => {
+                            append_unlock_log(&format!("Mode B 写入 ADSP QBG 失败: {}", e));
+                            pst.degraded_reason = format!("adsp_write_err({})", e);
+                        }
+                    }
+                } else {
+                    pst.hw_dirty = true;
+                    pst.hw_written_mv = term;
+                    pst.save(&st_path);
+                }
+            } else {
+                append_unlock_log("Mode B: 暂未捕获 uv_dev，已启用 uvctl.ko 4 路 votable 覆写");
+            }
+
+            let mut ov_ready = false;
+            let ov_tries = if dry_run() { 1 } else { 5 };
+            for _ in 0..ov_tries {
+                let _ = fs::write(kdir.join("uv_apply"), "1\n");
+                if read_i32_p(&kdir.join("uv_apply")) == Some(1) {
+                    ov_ready = true;
+                    break;
+                }
+                if !dry_run() {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+            if !ov_ready {
+                pst.degraded_reason = "uv_apply_incomplete".into();
+                append_unlock_log("Mode B 告警：uv_apply 未达到预期 4 路投票器覆写数");
+            }
+            pst.active_mode = "b".into();
+            pst.last_result = format!(
+                "Mode B 已生效（uvctl.ko）：关机 {} mV / ADSP 终止 {} mV（基准 {} mV）",
+                target_mv, term, base
+            );
             pst.last_error.clear();
             append_unlock_log(&pst.last_result);
         }
@@ -1520,7 +1945,9 @@ fn restore_inner(
     force_low_volt: bool,
     from_explicit: bool,
 ) -> Result<String, String> {
-    if pst.active_mode == "a2" && !force_low_volt {
+    if pst.hw_dirty {
+        try_restore_hardware_term_volt(dev, pst, force_low_volt)?;
+    } else if pst.active_mode == "a2" && !force_low_volt {
         let snap = read_votable_status(VOT_GAUGE_TERM);
         let orig_term = snap
             .deep_count_val
@@ -1530,18 +1957,20 @@ fn restore_inner(
             check_voltage_safe_for_raise(orig_term, false)?;
         }
     }
+    unload_uvctl_ko();
     let errs = clear_all_voltage_votables();
     let _ = unbind_real_soc();
     if pst.policy_applied {
         restore_super_ps_policy(pst);
     }
     let st_path = unlock_state_file();
-    let was_active = pst.active_mode == "a1" || pst.active_mode == "a2";
+    let was_active = matches!(pst.active_mode.as_str(), "a1" | "a2" | "b");
     pst.active_mode = "factory".into();
+    pst.degraded_reason.clear();
     if errs.is_empty() {
         pst.last_error.clear();
         if from_explicit || was_active {
-            pst.last_result = "已安全恢复原厂解容参数".into();
+            pst.last_result = "已安全恢复原厂解容参数并卸载 uvctl.ko".into();
             append_unlock_log(&pst.last_result);
         }
     } else {
@@ -1557,6 +1986,7 @@ fn restore_inner(
 pub fn restore_only(force_low_volt: bool) -> Result<String, String> {
     let dev = resolve_device();
     let mut pst = UnlockPersist::load(&unlock_state_file());
+    import_rescue_pending(&mut pst);
     let res = restore_inner(&dev, &mut pst, force_low_volt, true)?;
     let _ = cfg_set("unlock_enable", "0");
     let _ = cfg_set("unlock_real_soc", "0");
@@ -1566,22 +1996,65 @@ pub fn restore_only(force_low_volt: bool) -> Result<String, String> {
 pub fn restore_for_shutdown() {
     let dev = resolve_device();
     let mut pst = UnlockPersist::load(&unlock_state_file());
-    if pst.active_mode == "a1" || pst.active_mode == "a2" || pst.policy_applied || read_real_soc_bind_layers() > 0 {
-        let _ = restore_inner(&dev, &mut pst, true, false);
+    if matches!(pst.active_mode.as_str(), "a1" | "a2" | "b")
+        || pst.hw_dirty
+        || pst.policy_applied
+        || uvctl_ko_loaded()
+        || read_real_soc_bind_layers() > 0
+    {
+        if let Err(e) = restore_inner(&dev, &mut pst, false, false) {
+            append_unlock_log(&format!("退出期低电暂缓硬件回写（保留 hw_orig={}mV 供后续恢复）: {}", pst.hw_orig_mv, e));
+            let _ = fs::write(uvctl_ko_param_dir().join("resume"), "0\n");
+            let _ = clear_all_voltage_votables();
+            let _ = unbind_real_soc();
+            if pst.policy_applied {
+                restore_super_ps_policy(&mut pst);
+            }
+            pst.save(&unlock_state_file());
+        }
     }
 }
 
+pub fn uninstall_cleanup() -> String {
+    let dev = resolve_device();
+    let mut pst = UnlockPersist::load(&unlock_state_file());
+    import_rescue_pending(&mut pst);
+    let mut tag = "unlock_clean".to_string();
+    if pst.hw_dirty {
+        match try_restore_hardware_term_volt(&dev, &mut pst, false) {
+            Ok(_) => tag = "unlock_hw_restored".into(),
+            Err(e) => {
+                if !dry_run() {
+                    if let Some(orig) = resolve_factory_orig_mv(&dev, &pst) {
+                        let _ = write_atomic(RESCUE_PENDING_PATH, format!("{}\n", orig).as_bytes(), true);
+                    }
+                }
+                tag = format!("unlock_hw_deferred({})", e);
+            }
+        }
+    }
+    unload_uvctl_ko();
+    let _ = clear_all_voltage_votables();
+    let _ = unbind_real_soc();
+    if pst.policy_applied {
+        restore_super_ps_policy(&mut pst);
+    }
+    pst.active_mode = "factory".into();
+    pst.save(&unlock_state_file());
+    tag
+}
+
 pub fn sync_on_boot() {
-    let pst = UnlockPersist::load(&unlock_state_file());
+    let mut pst = UnlockPersist::load(&unlock_state_file());
+    import_rescue_pending(&mut pst);
     sync_runtime_cache(&pst);
     if st().c.enable != 0 && st().c.unlock_enable != 0 {
         if let Err(e) = apply_current() {
             append_unlock_log(&format!("开机同步未应用: {}", e));
         }
-    } else if pst.policy_applied || read_real_soc_bind_layers() > 0 {
+    } else if pst.hw_dirty || pst.policy_applied || uvctl_ko_loaded() || read_real_soc_bind_layers() > 0 {
         let dev = resolve_device();
-        let mut p = pst;
-        let _ = restore_inner(&dev, &mut p, true, false);
+        let _ = restore_inner(&dev, &mut pst, false, false);
     }
 }
 
@@ -1589,7 +2062,12 @@ pub fn on_config_changed() {
     if st().c.enable == 0 || st().c.unlock_enable == 0 {
         let dev = resolve_device();
         let mut pst = UnlockPersist::load(&unlock_state_file());
-        if pst.active_mode == "a1" || pst.active_mode == "a2" || pst.policy_applied || read_real_soc_bind_layers() > 0 {
+        if matches!(pst.active_mode.as_str(), "a1" | "a2" | "b")
+            || pst.hw_dirty
+            || pst.policy_applied
+            || uvctl_ko_loaded()
+            || read_real_soc_bind_layers() > 0
+        {
             let _ = restore_inner(&dev, &mut pst, false, false);
         }
     } else if let Err(e) = apply_current() {
@@ -1661,6 +2139,10 @@ pub fn build_status_json() -> String {
     let btype = read_trimmed_p(&oplus_batt_dir().join("battery_type")).unwrap_or_default();
     let ddrc_eval = eval_live_ddrc(dev.dt_spec.as_ref());
     let real_soc_layers = read_real_soc_bind_layers();
+    let ko_loaded = uvctl_ko_loaded();
+    let hw_term_live = if ko_loaded { ko_adsp_read() } else { None };
+    let target_clamped = c.unlock_target_mv.clamp(dev.slider_min_mv, dev.slider_max_mv);
+    let derived_term = derive_term_mv(target_clamped, dev.derive_base_mv);
 
     let presets_json = dev
         .quick_presets()
@@ -1719,15 +2201,17 @@ pub fn build_status_json() -> String {
         \"device\":{{\
             \"model\":{},\"device_code\":{},\"display_name\":{},\"system_version\":{},\"osrelease\":{},\
             \"is_op15\":{},\"supported\":{},\"blocked_reason\":{},\"conflict_module\":{},\
+            \"allow_mode_b\":{},\"derive_base_mv\":{},\"ko_exists\":{},\
             \"uv_thr_mv\":{},\"fresh_vbat0_mv\":{},\"fresh_vbat1_mv\":{},\
             \"slider_min_mv\":{},\"slider_max_mv\":{},\"default_target_mv\":{},\
             \"dt_temp_bands\":{},\"dt_top_level\":{},\"quick_presets\":[{}]\
         }},\
         \"config\":{{\
-            \"enabled\":{},\"mode\":{},\"target_mv\":{},\"no_super_ps\":{},\"real_soc\":{}\
+            \"enabled\":{},\"mode\":{},\"target_mv\":{},\"derived_term_mv\":{},\"no_super_ps\":{},\"real_soc\":{}\
         }},\
         \"state\":{{\
-            \"active_mode\":{},\"last_result\":{},\"last_error\":{},\"last_ts\":{},\
+            \"active_mode\":{},\"degraded_reason\":{},\"ko_loaded\":{},\"hw_dirty\":{},\"hw_orig_mv\":{},\"hw_written_mv\":{},\"hw_term_live_mv\":{},\
+            \"last_result\":{},\"last_error\":{},\"last_ts\":{},\
             \"policy_applied\":{},\"real_soc_bound\":{},\"real_soc_layers\":{},\"log_lines\":{}\
         }},\
         \"battery\":{{\
@@ -1748,6 +2232,9 @@ pub fn build_status_json() -> String {
         dev.supported,
         json_esc(&dev.blocked_reason),
         json_esc(&dev.conflict_module),
+        dev.allow_mode_b,
+        dev.derive_base_mv,
+        dev.ko_exists,
         dev.uv_thr_mv,
         dev.fresh_vbat0_mv,
         dev.fresh_vbat1_mv,
@@ -1759,10 +2246,17 @@ pub fn build_status_json() -> String {
         presets_json,
         c.unlock_enable != 0,
         json_esc(UnlockMode::from_str_loose(&c.unlock_mode).as_str()),
-        c.unlock_target_mv.clamp(dev.slider_min_mv, dev.slider_max_mv),
+        target_clamped,
+        derived_term,
         c.unlock_no_super_ps != 0,
         c.unlock_real_soc != 0,
         json_esc(&active_mode),
+        json_esc(&pst.degraded_reason),
+        ko_loaded,
+        pst.hw_dirty,
+        pst.hw_orig_mv,
+        pst.hw_written_mv,
+        opt_i32_json(hw_term_live),
         json_esc(&pst.last_result),
         json_esc(&pst.last_error),
         pst.last_ts,
@@ -1813,8 +2307,10 @@ pub fn run_recon() -> String {
         out.push_str(&format!("blocked_reason={}\n", dev.blocked_reason));
     }
     out.push_str(&format!(
-        "range={}..{} default={} uv_thr={} fresh_v0={} fresh_v1={} mode_b=disabled(safe_userspace_only)\n",
-        dev.slider_min_mv, dev.slider_max_mv, dev.default_target_mv, dev.uv_thr_mv, dev.fresh_vbat0_mv, dev.fresh_vbat1_mv
+        "range={}..{} default={} uv_thr={} fresh_v0={} fresh_v1={} allow_mode_b={} derive_base={} uvctl_ko_exists={} uvctl_ko_loaded={}\n",
+        dev.slider_min_mv, dev.slider_max_mv, dev.default_target_mv, dev.uv_thr_mv,
+        dev.fresh_vbat0_mv, dev.fresh_vbat1_mv, dev.allow_mode_b, dev.derive_base_mv,
+        dev.ko_exists, uvctl_ko_loaded()
     ));
     out.push_str(&format!(
         "battery_type={} vbat_uv={:?} vbat_now={:?} temp_01c={:?} cc={:?} ddrc={:?} cali={} fcc={:?}({})\n",
@@ -1944,7 +2440,7 @@ pub fn handle_cmd(args: &[&str]) -> String {
                 None | Some("") | Some("-") => None,
                 Some(m) => match UnlockMode::from_str_strict(m) {
                     Some(parsed) => Some(parsed),
-                    None => return json_err("bad_arg", &format!("不支持的运行模式: {}（仅允许 a1 / a2）", m)),
+                    None => return json_err("bad_arg", &format!("不支持的运行模式: {}（仅允许 a1 / a2 / b）", m)),
                 },
             };
             let mv_arg = match args.get(2).copied() {
@@ -1970,7 +2466,7 @@ pub fn handle_cmd(args: &[&str]) -> String {
             };
 
             let target_mode = mode_arg.unwrap_or_else(|| UnlockMode::from_str_loose(&st().c.unlock_mode));
-            if target_mode == UnlockMode::ShutdownOnly {
+            if target_mode != UnlockMode::DdrcZero {
                 if let Some(mv) = mv_arg {
                     if mv < dev.slider_min_mv || mv > dev.slider_max_mv {
                         return json_err(
@@ -1994,7 +2490,7 @@ pub fn handle_cmd(args: &[&str]) -> String {
             }
             let _ = cfg_set("unlock_enable", "1");
             let _ = cfg_set("unlock_mode", target_mode.as_str());
-            if target_mode == UnlockMode::ShutdownOnly {
+            if target_mode != UnlockMode::DdrcZero {
                 if let Some(mv) = mv_arg {
                     if let Err(e) = cfg_set("unlock_target_mv", &mv.to_string()) {
                         return json_err("cfg_write", e);
@@ -2039,13 +2535,15 @@ pub fn status_lines() -> String {
     };
     let vbat_uv = read_i32_p(&oplus_batt_dir().join("vbat_uv")).unwrap_or(0);
     format!(
-        "cfg_unlock_enable={}\ncfg_unlock_mode={}\ncfg_unlock_target_mv={}\ncfg_unlock_no_super_ps={}\ncfg_unlock_real_soc={}\nunlock_active_mode={}\nunlock_vbat_uv={}\n",
+        "cfg_unlock_enable={}\ncfg_unlock_mode={}\ncfg_unlock_target_mv={}\ncfg_unlock_no_super_ps={}\ncfg_unlock_real_soc={}\nunlock_active_mode={}\nunlock_ko_loaded={}\nunlock_hw_dirty={}\nunlock_vbat_uv={}\n",
         c.unlock_enable,
         UnlockMode::from_str_loose(&c.unlock_mode).as_str(),
         c.unlock_target_mv,
         c.unlock_no_super_ps,
         c.unlock_real_soc,
         mode,
+        uvctl_ko_loaded() as i32,
+        pst.hw_dirty as i32,
         vbat_uv
     )
 }
@@ -2055,12 +2553,18 @@ pub fn doctor_lines() -> String {
     let pst = UnlockPersist::load(&unlock_state_file());
     let gsd = read_votable_status(VOT_GAUGE_SHUTDOWN);
     format!(
-        "unlock enable={} mode={} active={} is_op15={} supported={} target={}mV range={}..{} fresh={}/{} vbat_uv_eff={:?} se_voter={:?} policy={}\n",
+        "unlock enable={} mode={} active={} is_op15={} supported={} allow_b={} ko_exists={} ko_loaded={} hw_dirty={} hw_orig={} hw_wr={} target={}mV range={}..{} fresh={}/{} vbat_uv_eff={:?} se_voter={:?} policy={}\n",
         st().c.unlock_enable,
         st().c.unlock_mode,
         if pst.active_mode.is_empty() { "factory" } else { pst.active_mode.as_str() },
         dev.is_op15 as i32,
         dev.supported as i32,
+        dev.allow_mode_b as i32,
+        dev.ko_exists as i32,
+        uvctl_ko_loaded() as i32,
+        pst.hw_dirty as i32,
+        pst.hw_orig_mv,
+        pst.hw_written_mv,
         st().c.unlock_target_mv,
         dev.slider_min_mv,
         dev.slider_max_mv,
@@ -2171,5 +2675,17 @@ mod tests {
         assert!(is_op15_sku("CPH2747", "").is_some());
         assert!(is_op15_sku("UNKNOWN", "OP60FFL1").is_some());
         assert!(is_op15_sku("PJZ110", "OP5CF9L1").is_none()); // 一加 13 明确识别为非一加 15
+    }
+
+    #[test]
+    fn op15_mode_b_derive_term_respects_2400mv_floor() {
+        // 一加 15 基准 2900mV：2750 -> 2600, 2800 -> 2700, 2850 -> 2800, 2900 -> 2900
+        assert_eq!(derive_term_mv(2750, 2900), 2600);
+        assert_eq!(derive_term_mv(2800, 2900), 2700);
+        assert_eq!(derive_term_mv(2850, 2900), 2800);
+        assert_eq!(derive_term_mv(2900, 2900), 2900);
+        assert_eq!(derive_term_mv(3050, 2900), 3050);
+        assert_eq!(derive_term_mv(2500, 2900), 2400); // 硬下限 2400mV
+        assert_eq!(derive_term_mv(2750, 0), 2750);
     }
 }

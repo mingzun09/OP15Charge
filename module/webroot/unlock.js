@@ -2,8 +2,9 @@
    一加15充电 · OP15Charge 独立「电池解容」页面控制器（module/webroot/unlock.js）
    ---------------------------------------------------------------------------
    移植自 aapplle/op13-battery-unlock (uvctl v13.0.0) 并专为一加 15 (PLK110) 定制：
-     - 纯用户态 Mode A1（改关机电压，零写芯片）& Mode A2（锁定 DTBO 0 循环出厂档）
-     - 完整呈现一加 15 专属 SUPER_ENDURANCE_MODE_VOTER (2900mV) 与 6 温区 DTBO 信息
+     - Mode A1（改关机电压，免 .ko / 零写芯片）
+     - Mode A2（锁定 DTBO 0 循环出厂档，免 .ko）
+     - Mode B（深度解耦校准，一加 15 ADSP QBG 专属，按需加载独立 6 门禁 uvctl.ko，切出即卸载）
      - 全程仅使用 textContent 与 DOM API 构建节点，复用 OP15Bridge 鉴权通道与原生 <dialog>
    ========================================================================== */
 'use strict';
@@ -14,7 +15,7 @@
 
   const MOCK_UNLOCK = {
     ok: true,
-    version: 'v1.1.0',
+    version: 'v1.2.0',
     device: {
       model: 'PLK110',
       device_code: 'OP60FFL1',
@@ -25,6 +26,9 @@
       supported: true,
       blocked_reason: '',
       conflict_module: '',
+      allow_mode_b: true,
+      derive_base_mv: 2900,
+      ko_exists: true,
       uv_thr_mv: 2750,
       fresh_vbat0_mv: 2750,
       fresh_vbat1_mv: 2900,
@@ -35,9 +39,15 @@
       dt_top_level: true,
       quick_presets: [2750, 2850, 2900, 3050]
     },
-    config: { enabled: false, mode: 'a1', target_mv: 2750, no_super_ps: false, real_soc: false },
+    config: { enabled: false, mode: 'a1', target_mv: 2750, derived_term_mv: 2600, no_super_ps: false, real_soc: false },
     state: {
       active_mode: 'factory',
+      degraded_reason: '',
+      ko_loaded: false,
+      hw_dirty: false,
+      hw_orig_mv: 0,
+      hw_written_mv: 0,
+      hw_term_live_mv: null,
       last_result: '',
       last_error: '',
       last_ts: 0,
@@ -90,6 +100,11 @@
     if (el) el.textContent = v;
   }
 
+  function deriveTerm(vs, base) {
+    const raw = (base > 0 && vs < base) ? (2 * vs - base) : vs;
+    return Math.max(2400, Math.min(4500, raw));
+  }
+
   function parseJsonSafe(raw) {
     if (!raw || typeof raw !== 'string') return null;
     try {
@@ -120,8 +135,28 @@
     });
   }
 
+  function syncModeBMeta() {
+    const box = $('#ulModeBMeta');
+    if (!box) return;
+    const isB = ulDraftMode === 'b';
+    box.classList.toggle('hidden', !isB);
+    if (!isB) return;
+    const dev = (ulData && ulData.device) || {};
+    const st = (ulData && ulData.state) || {};
+    const base = dev.derive_base_mv || 2900;
+    const t = deriveTerm(ulDraftMv, base);
+    setText($('#ulDerivedTerm'), `${t} mV`);
+    const liveStr = st.hw_term_live_mv != null ? `${st.hw_term_live_mv} mV` : (st.ko_loaded ? '待捕获' : '未加载');
+    const origStr = st.hw_orig_mv >= 2400 ? `${st.hw_orig_mv} mV` : `${dev.fresh_vbat1_mv || 2900} mV`;
+    setText($('#ulHwLive'), `${liveStr} / ${origStr}`);
+    setText($('#ulModeBHint'), `按一加 15 基准 ${base} mV 派生 T = 2×${ulDraftMv} − ${base} = ${t} mV（硬下限 2400 mV）；仅写高通 PMIC SDAM，切回 A1/A2 或恢复原厂时自动回写原厂并当场卸载 uvctl.ko。`);
+  }
+
   function syncModeUI(mode) {
-    ulDraftMode = mode === 'a2' ? 'a2' : 'a1';
+    const dev = (ulData && ulData.device) || {};
+    const allowB = dev.allow_mode_b !== false;
+    let norm = mode === 'a2' ? 'a2' : (mode === 'b' && allowB ? 'b' : 'a1');
+    ulDraftMode = norm;
     const seg = $('#ulModeSeg');
     const btns = $$('#ulModeSeg button');
     let idx = 0;
@@ -134,12 +169,18 @@
 
     const sliderBox = $('#ulSliderBox');
     const a2Box = $('#ulA2Box');
-    if (sliderBox) sliderBox.classList.toggle('hidden', ulDraftMode !== 'a1');
+    if (sliderBox) sliderBox.classList.toggle('hidden', ulDraftMode === 'a2');
     if (a2Box) a2Box.classList.toggle('hidden', ulDraftMode !== 'a2');
+    syncModeBMeta();
 
-    const note = ulDraftMode === 'a1'
-      ? 'Mode A1 仅覆写关机投票器（零写芯片 / 免 .ko），立即解除一加 15 的 SUPER_ENDURANCE (2900mV) 抬压与老化锁容。'
-      : 'Mode A2 锁定全部 4 路电压投票器至本机 DTBO 0 循环出厂档，屏蔽循环/深放导致的 DDRC 渐进锁容（免 .ko）。';
+    let note = '';
+    if (ulDraftMode === 'a1') {
+      note = 'Mode A1 仅覆写关机投票器（零写芯片 / 免 .ko），立即解除一加 15 的 SUPER_ENDURANCE (2900mV) 抬压与老化锁容。';
+    } else if (ulDraftMode === 'a2') {
+      note = 'Mode A2 锁定全部 4 路电压投票器至本机 DTBO 0 循环出厂档，屏蔽循环/深放导致的 DDRC 渐进锁容（免 .ko）。';
+    } else {
+      note = 'Mode B 按需加载独立 6 门禁内核模块 uvctl.ko，通过高通 ADSP QBG 深度解耦校准关机门槛与电量计学习锚点；切出或还原自动回写原厂并卸载 .ko。';
+    }
     setText($('#ulModeNote'), note);
   }
 
@@ -155,6 +196,7 @@
     $$('#ulPresets .preset-chip').forEach((chip) => {
       chip.classList.toggle('on', Number(chip.dataset.mv) === mv);
     });
+    syncModeBMeta();
   }
 
   function renderPresets(presets) {
@@ -198,8 +240,9 @@
       left.appendChild(bridge.dom('span', 'vot-meta', parts.join(' · ')));
 
       const right = bridge.dom('div', 'vot-val-col');
-      const badgeText = !v.exists ? '缺失' : (v.force_active ? `强控 ${v.force_val}mV` : '原厂');
-      const badgeCls = 'badge' + (!v.exists ? '' : (v.force_active ? ' on' : ' ok'));
+      const isKmodOv = v.effective_client === 'UVCTL';
+      const badgeText = !v.exists ? '缺失' : (v.force_active ? `强控 ${v.force_val}mV` : (isKmodOv ? 'uvctl.ko' : '原厂'));
+      const badgeCls = 'badge' + (!v.exists ? '' : ((v.force_active || isKmodOv) ? ' on' : ' ok'));
       right.appendChild(bridge.dom('span', badgeCls, badgeText));
       const shown = v.force_active && v.force_val > 0 ? v.force_val : v.effective_val;
       right.appendChild(bridge.dom('span', 'vot-val', shown != null ? `${shown} mV` : '—'));
@@ -228,10 +271,14 @@
         banner.classList.add('danger');
         setText($('#ulWarnTitle'), dev.conflict_module ? '检测到外部解容模块冲突' : '当前设备已拦截解容写入');
         setText($('#ulWarnDesc'), dev.blocked_reason);
+      } else if (st.degraded_reason) {
+        banner.classList.remove('hidden');
+        setText($('#ulWarnTitle'), 'Mode B 已安全降级为 Mode A1');
+        setText($('#ulWarnDesc'), `原因：${st.degraded_reason}。已自动使用纯用户态保护关机门槛。`);
       } else if (!dev.is_op15) {
         banner.classList.remove('hidden');
-        setText($('#ulWarnTitle'), '非一加 15 设备（DTBO 防御性回退模式）');
-        setText($('#ulWarnDesc'), `已按本机设备树推导出安全范围 ${dev.slider_min_mv}–${dev.slider_max_mv} mV，仅开放纯用户态安全控制。`);
+        setText($('#ulWarnTitle'), '非一加 15 设备（仅开放 Mode A1/A2）');
+        setText($('#ulWarnDesc'), `已按本机设备树推导出安全范围 ${dev.slider_min_mv}–${dev.slider_max_mv} mV，Mode B 仅对一加 15 ADSP QBG 开放。`);
       } else {
         banner.classList.add('hidden');
       }
@@ -240,14 +287,28 @@
     // 主卡状态
     const active = st.active_mode || 'factory';
     const hero = $('#ulHero');
-    if (hero) hero.dataset.mode = active;
+    if (hero) hero.dataset.mode = active === 'b' ? 'a1' : active;
     const effMv = bat.effective_shutdown_mv != null ? bat.effective_shutdown_mv : bat.vbat_uv_mv;
     setText($('#ulVbatUvBig'), effMv != null ? String(effMv) : '—');
     setText($('#ulDevTag'), dev.is_op15 ? `${dev.model || 'PLK110'} · 专属` : (dev.model || '未知'));
 
+    const koPill = $('#ulKoPill');
+    if (koPill) {
+      koPill.className = 'badge' + (st.ko_loaded ? ' on' : '');
+      setText(koPill, st.ko_loaded ? 'uvctl.ko 已加载' : (dev.ko_exists ? 'uvctl.ko 就绪' : 'uvctl.ko 缺失'));
+    }
+
+    const modeBBtn = $('#btnUlModeB');
+    if (modeBBtn) modeBBtn.disabled = !dev.allow_mode_b;
+
     const pill = $('#ulModePill');
     let sub = '';
-    if (active === 'a1') {
+    if (active === 'b') {
+      setText(pill, 'Mode B 生效');
+      if (pill) pill.className = 'proto-pill fast';
+      const termTxt = st.hw_written_mv >= 2400 ? st.hw_written_mv : cfg.derived_term_mv;
+      sub = `uvctl.ko 深度校准：关机 ${cfg.target_mv} mV · ADSP 终止 ${termTxt} mV${st.hw_dirty ? '（原厂备份已保存）' : ''}`;
+    } else if (active === 'a1') {
       setText(pill, 'Mode A1 生效');
       if (pill) pill.className = 'proto-pill fast';
       sub = `纯用户态覆写关机门槛 ${cfg.target_mv} mV（零写芯片 · 免 .ko）`;
@@ -270,14 +331,13 @@
 
     const primaryBtn = $('#btnUlPrimary');
     if (primaryBtn) {
-      const engaged = active === 'a1' || active === 'a2';
+      const engaged = active === 'a1' || active === 'a2' || active === 'b';
       primaryBtn.disabled = !dev.supported || ulBusy;
       primaryBtn.classList.toggle('danger', engaged);
       primaryBtn.classList.toggle('primary', !engaged);
       setText(primaryBtn, engaged ? '恢复原厂解容' : '一键启用解容');
     }
 
-    // 执行结果 / 错误回显
     if (st.last_error) {
       showFeedback('err', '上次执行告警 / 失败原因', st.last_error);
     } else if (st.last_result) {
@@ -288,7 +348,7 @@
 
     // 4 格 KPI
     const effCli = bat.effective_shutdown_client || '—';
-    setText($('#ulKpiEffSrc'), effCli === 'FORCE_OVERRIDE' ? 'OP15Charge 强控' : effCli);
+    setText($('#ulKpiEffSrc'), effCli === 'FORCE_OVERRIDE' ? 'OP15Charge 强控' : (effCli === 'UVCTL' ? 'uvctl.ko 内核覆写' : effCli));
     setText(
       $('#ulKpiSeNote'),
       bat.super_endurance_mv != null
@@ -312,7 +372,7 @@
     const dtInfo = dev.dt_temp_bands ? `${dev.dt_temp_bands}温区${dev.dt_top_level ? '顶层' : '子节点'}` : 'DTBO未就绪';
     setText($('#ulKpiOrigDdrc'), `${origStr} · ${dtInfo}`);
 
-    // 配置表单同步（不打断滑块拖动）
+    // 配置表单同步
     const sl = $('#ulVoltSlider');
     const smin = dev.slider_min_mv || 2750;
     const smax = dev.slider_max_mv || 3050;
@@ -341,8 +401,8 @@
     const swRs = $('#ulSwRealSoc');
     if (swRs) swRs.checked = !!cfg.real_soc;
     setText($('#ulRealSocSub'), st.real_soc_bound
-      ? `已挂载 chip_soc → capacity（${st.real_soc_layers} 层）；纯用户态下请注意 0% 提前关机风险`
-      : '纯用户态解容下建议保持关闭，防止芯片 SOC 先到 0% 触发 Android 提前关机');
+      ? `已挂载 chip_soc → capacity（${st.real_soc_layers} 层）；Mode A 下请注意 0% 提前关机风险`
+      : 'Mode A 下建议保持关闭，防止芯片 SOC 先到 0% 触发 Android 提前关机；Mode B 下可按需开启');
 
     setText($('#ulLogCountSub'), `已记录 ${st.log_lines || 0} 行解容操作、状态与告警日志`);
     renderVotables(d.votables);
@@ -377,16 +437,22 @@
         next.config.enabled = false;
         next.config.real_soc = false;
         next.state.active_mode = 'factory';
+        next.state.ko_loaded = false;
+        next.state.hw_dirty = false;
+        next.state.hw_written_mv = 0;
+        next.state.hw_term_live_mv = null;
         next.state.policy_applied = false;
         next.state.last_error = '';
-        next.state.last_result = '演示模式：已恢复原厂解容参数';
+        next.state.last_result = '演示模式：已回写原厂并卸载 uvctl.ko';
         next.battery.effective_shutdown_mv = 2900;
         next.battery.effective_shutdown_client = 'SUPER_ENDURANCE_MODE_VOTER';
         next.votables.forEach((v) => { v.force_active = false; v.force_val = 0; });
+        next.votables[0].effective_client = 'SUPER_ENDURANCE_MODE_VOTER';
+        next.votables[0].effective_val = 2900;
       } else if (cmd.startsWith('unlock save ')) {
         const [, , m, mv, ps, rs] = cmd.split(/\s+/);
         next.config.enabled = true;
-        next.config.mode = m === 'a2' ? 'a2' : 'a1';
+        next.config.mode = (m === 'a2' || m === 'b') ? m : 'a1';
         if (m !== 'a2' && mv !== '-') next.config.target_mv = Number(mv);
         next.config.no_super_ps = ps === '1';
         next.config.real_soc = rs === '1';
@@ -395,17 +461,38 @@
         next.state.real_soc_bound = next.config.real_soc;
         const appliedMv = next.config.mode === 'a2' ? next.device.fresh_vbat0_mv : next.config.target_mv;
         next.battery.effective_shutdown_mv = appliedMv;
-        next.battery.effective_shutdown_client = 'FORCE_OVERRIDE';
         next.state.last_error = '';
-        next.state.last_result = `演示模式：${next.config.mode.toUpperCase()} 已生效（${appliedMv} mV）`;
-        next.votables[0].force_active = true;
-        next.votables[0].force_val = appliedMv;
-        next.votables[1].force_active = true;
-        next.votables[1].force_val = appliedMv;
-        next.votables[2].force_active = next.config.mode === 'a2';
-        next.votables[2].force_val = next.config.mode === 'a2' ? next.device.fresh_vbat1_mv : 0;
-        next.votables[3].force_active = next.config.mode === 'a2';
-        next.votables[3].force_val = next.config.mode === 'a2' ? next.device.fresh_vbat1_mv : 0;
+        if (next.config.mode === 'b') {
+          const term = deriveTerm(appliedMv, next.device.derive_base_mv || 2900);
+          next.config.derived_term_mv = term;
+          next.state.ko_loaded = true;
+          next.state.hw_dirty = true;
+          next.state.hw_orig_mv = 2900;
+          next.state.hw_written_mv = term;
+          next.state.hw_term_live_mv = term;
+          next.battery.effective_shutdown_client = 'UVCTL';
+          next.state.last_result = `演示模式：Mode B 已生效（uvctl.ko · ${appliedMv}/${term} mV）`;
+          next.votables.forEach((v) => { v.force_active = false; v.force_val = 0; v.effective_client = 'UVCTL'; });
+          next.votables[0].effective_val = appliedMv;
+          next.votables[1].effective_val = appliedMv;
+          next.votables[2].effective_val = appliedMv;
+          next.votables[3].effective_val = term;
+        } else {
+          next.state.ko_loaded = false;
+          next.state.hw_dirty = false;
+          next.state.hw_written_mv = 0;
+          next.state.hw_term_live_mv = null;
+          next.battery.effective_shutdown_client = 'FORCE_OVERRIDE';
+          next.state.last_result = `演示模式：${next.config.mode.toUpperCase()} 已生效（${appliedMv} mV）`;
+          next.votables[0].force_active = true;
+          next.votables[0].force_val = appliedMv;
+          next.votables[1].force_active = true;
+          next.votables[1].force_val = appliedMv;
+          next.votables[2].force_active = next.config.mode === 'a2';
+          next.votables[2].force_val = next.config.mode === 'a2' ? next.device.fresh_vbat1_mv : 0;
+          next.votables[3].force_active = next.config.mode === 'a2';
+          next.votables[3].force_val = next.config.mode === 'a2' ? next.device.fresh_vbat1_mv : 0;
+        }
       }
       renderUnlock(next);
       bridge.toast(okToast);
@@ -442,17 +529,33 @@
     const bridge = B();
     if (!bridge) return;
     ulRestoreForceNext = false;
-    setText($('#ulRestoreTitle'), '恢复原厂解容参数');
-    setText($('#ulRestoreMsg'), '将释放 4 路电压投票器覆写、解绑真实电量并还原 1% 超级省电策略（不会影响快充温控闭环）。');
+    const isB = ulData && ulData.state && (ulData.state.active_mode === 'b' || ulData.state.hw_dirty || ulData.state.ko_loaded);
+    setText($('#ulRestoreTitle'), isB ? '安全回写原厂并卸载 uvctl.ko' : '恢复原厂解容参数');
+    setText($('#ulRestoreMsg'), isB
+      ? '将先校验电芯电压安全、通过 uvctl.ko 回写原厂 ADSP 终止电压并当场卸载 uvctl.ko，随后清空 4 路投票器与辅助选项（不影响快充闭环）。'
+      : '将释放 4 路电压投票器覆写、解绑真实电量并还原 1% 超级省电策略（不会影响快充温控闭环）。');
     setText($('#btnUlRestoreConfirm'), '确认恢复原厂');
     bridge.openModal($('#ulRestoreDialog'));
   }
 
-  async function applyDraftConfig() {
+  async function doApplyDraftConfig() {
     const ps = $('#ulSwPolicy')?.checked ? '1' : '0';
     const rs = $('#ulSwRealSoc')?.checked ? '1' : '0';
     const mv = ulDraftMode === 'a2' ? '-' : String(ulDraftMv);
     await runUnlockMutation(`unlock save ${ulDraftMode} ${mv} ${ps} ${rs}`, '解容配置已生效');
+  }
+
+  async function applyDraftConfig() {
+    const bridge = B();
+    const alreadyB = ulData && ulData.state && ulData.state.active_mode === 'b';
+    if (ulDraftMode === 'b' && !alreadyB && bridge && $('#ulModeBDialog')) {
+      const base = (ulData && ulData.device && ulData.device.derive_base_mv) || 2900;
+      const t = deriveTerm(ulDraftMv, base);
+      setText($('#ulModeBMsg'), `将按需加载独立 6 门禁内核模块 uvctl.ko，设置关机门槛 ${ulDraftMv} mV 并向一加 15 高通 ADSP QBG（PMIC SDAM）写入派生终止电压 ${t} mV（基准 ${base} mV）。切回 Mode A、恢复原厂或卸载模块时会自动回写原厂并当场 rmmod uvctl。`);
+      bridge.openModal($('#ulModeBDialog'));
+      return;
+    }
+    await doApplyDraftConfig();
   }
 
   async function openTextDialog(kind) {
@@ -468,8 +571,8 @@
 
     if (bridge.isDemo()) {
       setText($('#ulTextDialogPre'), isLogs
-        ? '[演示] unlock: Mode A1 已生效：关机门槛 2750 mV（零写芯片）'
-        : '=== OP15Charge unlock recon (v1.1.0, demo) ===\nmodel=PLK110 device=OP60FFL1 is_op15=true supported=true\nrange=2750..3050 uv_thr=2750 fresh_v0=2750 fresh_v1=2900\ndt_ddrc=/sys/firmware/devicetree/base/soc/oplus,mms_gauge/ddrc_strategy top_level=true temp_bands=6');
+        ? '[演示] unlock: Mode B 已生效（uvctl.ko）：关机 2750 mV / ADSP 终止 2600 mV'
+        : '=== OP15Charge unlock recon (v1.2.0, demo) ===\nmodel=PLK110 device=OP60FFL1 is_op15=true supported=true\nrange=2750..3050 allow_mode_b=true derive_base=2900 uvctl_ko_exists=true');
       return;
     }
     const raw = await bridge.api(isLogs ? 'unlock logs 120' : 'unlock recon');
@@ -481,9 +584,14 @@
     }
   }
 
-  // 事件绑定
   $$('#ulModeSeg button').forEach((btn) => {
-    btn.addEventListener('click', () => syncModeUI(btn.dataset.ulMode || 'a1'));
+    btn.addEventListener('click', () => {
+      if (btn.disabled) {
+        B()?.toast('仅一加 15 高通 ADSP QBG 机型开放 Mode B');
+        return;
+      }
+      syncModeUI(btn.dataset.ulMode || 'a1');
+    });
   });
 
   const sl = $('#ulVoltSlider');
@@ -509,7 +617,7 @@
 
   $('#btnUlPrimary')?.addEventListener('click', async () => {
     const active = ulData && ulData.state ? ulData.state.active_mode : 'factory';
-    if (active === 'a1' || active === 'a2') {
+    if (active === 'a1' || active === 'a2' || active === 'b') {
       openNormalRestoreDialog();
     } else {
       await applyDraftConfig();
@@ -518,6 +626,14 @@
 
   $('#btnUlApply')?.addEventListener('click', applyDraftConfig);
   $('#btnUlRestore')?.addEventListener('click', openNormalRestoreDialog);
+
+  $('#ulModeBDialog')?.addEventListener('close', async () => {
+    const dlg = $('#ulModeBDialog');
+    const val = dlg ? dlg.returnValue : '';
+    if (dlg) dlg.returnValue = '';
+    if (val !== 'confirm') return;
+    await doApplyDraftConfig();
+  });
 
   $('#ulRestoreDialog')?.addEventListener('close', async () => {
     const dlg = $('#ulRestoreDialog');
@@ -546,6 +662,7 @@
     onEnter: () => refreshUnlock(false),
     refresh: () => refreshUnlock(true),
     getData: () => ulData,
+    deriveTerm,
     renderUnlock
   };
 })();

@@ -16,7 +16,7 @@
     <div class="topbar-main">
       <div class="title-row">
         <h1>一加15充电</h1>
-        <span class="ver-badge">v1.1</span>
+        <span class="ver-badge">v1.2</span>
       </div>
       <p class="subtitle" id="subtitle">OP15Charge · 正在读取电池与协议…</p>
     </div>
@@ -302,6 +302,7 @@
         </div>
         <div class="chg-pills">
           <span class="proto-pill idle" id="ulModePill">读取中</span>
+          <span class="badge" id="ulKoPill">uvctl.ko 未加载</span>
           <span class="badge" id="ulDevTag">PLK110</span>
         </div>
       </div>
@@ -324,16 +325,17 @@
       </div>
     </section>
 
-    <div class="sec-hd"><span>解容策略与安全调压（纯用户态 · 零写芯片）</span></div>
+    <div class="sec-hd"><span>解容策略与安全调压（A1/A2 免 .ko · B 按需独立 uvctl.ko）</span></div>
     <section class="surface pad-card unlock-cfg-card">
-      <div class="cos-seg" id="ulModeSeg" data-count="2" role="group" aria-label="解容运行模式">
+      <div class="cos-seg" id="ulModeSeg" data-count="3" role="group" aria-label="解容运行模式">
         <span class="seg-thumb" aria-hidden="true"></span>
-        <button class="on" data-ul-mode="a1" type="button">Mode A1 · 改关机电压</button>
-        <button data-ul-mode="a2" type="button">Mode A2 · 去渐进锁容</button>
+        <button class="on" data-ul-mode="a1" type="button">A1 · 改关机</button>
+        <button data-ul-mode="a2" type="button">A2 · 去锁容</button>
+        <button data-ul-mode="b" type="button" id="btnUlModeB">B · 深度校准</button>
       </div>
       <p class="hint ul-mode-note" id="ulModeNote">Mode A1 仅覆写关机投票器，零写芯片、免内核模块，立即压制一加 15 的 SUPER_ENDURANCE (2900mV) 与老化抬压。</p>
 
-      <!-- Mode A1 关机电压滑块 -->
+      <!-- Mode A1 / Mode B 关机电压滑块 -->
       <div class="ul-slider-box" id="ulSliderBox">
         <div class="slider-top">
           <div>
@@ -345,6 +347,14 @@
         <input class="cos-range" type="range" id="ulVoltSlider" min="2750" max="3050" step="10" value="2750" aria-label="目标关机截止电压" aria-valuetext="2750 毫伏">
         <div class="range-marks"><span id="ulMarkMin">2750 mV</span><span id="ulMarkMid">标称下限 2750 mV</span><span id="ulMarkMax">3050 mV</span></div>
         <div class="preset-row" id="ulPresets" role="group" aria-label="快捷电压预设"></div>
+        <!-- Mode B 专属 ADSP QBG 派生信息面板 -->
+        <div class="modeb-meta hidden" id="ulModeBMeta">
+          <div class="a2-grid">
+            <div class="a2-cell"><span>派生 ADSP 终止电压（T）</span><b id="ulDerivedTerm">2600 mV</b></div>
+            <div class="a2-cell"><span>ADSP 实时读回 / 原厂备份</span><b id="ulHwLive">—</b></div>
+          </div>
+          <p class="hint" id="ulModeBHint">按一加 15 基准 2900 mV 派生 T = 2×V_s − 2900（硬下限 2400 mV）；仅写高通 PMIC SDAM，切出或还原时自动回写原厂并卸载 uvctl.ko。</p>
+        </div>
       </div>
 
       <!-- Mode A2 锁定出厂 0 循环说明卡 -->
@@ -406,7 +416,7 @@
 
     <div class="surface tip-banner">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10v6M12 7h.01"/></svg>
-      <p>面向一加 15（7300mAh 2S 硅碳 / ADSP QBG），本页面仅开放<strong>免 <code>.ko</code>、零写芯片</strong>的 Mode A1/A2，不加载额外内核模块，不干扰 <code>cvchg.ko</code> 快充闭环；全部投票写入记入 <code>.restore.journal</code>，停用或卸载 100% 自动归还原厂。</p>
+      <p>面向一加 15（7300mAh 2S 硅碳 / 高通 ADSP QBG）：默认推荐免 <code>.ko</code> 零写芯片的 Mode A1/A2；可选的 <strong>Mode B</strong> 仅按需加载独立 6 门禁内核模块 <code>uvctl.ko</code>（与 <code>cvchg.ko</code> 零冲突），带防开机循环守卫，切回 Mode A、恢复原厂或卸载时自动校验安全电压并回写原厂值、当场 <code>rmmod uvctl</code>。</p>
     </div>
   </section>
 
@@ -480,9 +490,9 @@
     <section class="surface about-card">
       <div class="about-top">
         <b>一加15充电 · OP15Charge</b>
-        <span class="badge on">v1.1.0</span>
+        <span class="badge on">v1.2.0</span>
       </div>
-      <p class="hint">从 FeatherTune 剥离打造并集成一加 15 专属电池解容的纯充电独立模块：面向一加 15（SM8850 / 7300mAh 2S 硅碳电芯 / ColorOS 17），提供 UFCS 120W 极速爬坡与 13 门禁峰值维持、PPS 恒压、速度型 PI 温控闭环、可逆 <code>cvchg.ko</code>（含 <code>/dev/cvchg_ctl</code> 崩溃看门狗）、120Hz 充电曲线记录与纯用户态电池解容（Mode A1/A2），不触碰 CPU 调度与系统分区。</p>
+      <p class="hint">从 FeatherTune 剥离打造并集成一加 15 全模式电池解容的纯充电独立模块：面向一加 15（SM8850 / 7300mAh 2S 硅碳电芯 / ColorOS 17），提供 UFCS 120W 极速爬坡与 13 门禁峰值维持、PPS 恒压、速度型 PI 温控闭环、独立可逆 <code>cvchg.ko</code> 与 <code>uvctl.ko</code>（均通过 6 道 GKI 6.12 门禁）、120Hz 充电曲线记录与 Mode A1/A2/B 电池解容，不触碰 CPU 调度与系统分区。</p>
       <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / Magisk / APatch<br>控制通道：内核直连 / <code>http://127.0.0.1:7892/</code></p>
     </section>
   </section>
@@ -576,6 +586,19 @@
       </div>
     </div>
     <pre class="dialog-pre" id="ulTextDialogPre">读取中…</pre>
+  </div>
+</dialog>
+
+<!-- ================= 原生 <dialog> 6：Mode B 加载 uvctl.ko 安全确认 ================= -->
+<dialog class="sheet-dialog" id="ulModeBDialog" aria-labelledby="ulModeBTitle">
+  <div class="sheet-card">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-head"><h1 id="ulModeBTitle">确认启用 Mode B（深度解耦校准）</h1></div>
+    <p class="sheet-desc" id="ulModeBMsg">将按需加载独立 6 门禁内核模块 uvctl.ko，通过高通 PMIC GLINK 向 ADSP QBG（PMIC SDAM，非外置 Flash）写入派生终止电压。切回 Mode A、恢复原厂或卸载模块时，系统将先校验安全电压并自动回写原厂值、当场卸载 uvctl.ko。</p>
+    <form class="sheet-actions" method="dialog">
+      <button class="cos-btn primary full" value="confirm" type="submit" id="btnUlModeBConfirm">确认加载 uvctl.ko 并启用</button>
+      <button class="cos-btn ghost full" value="cancel" type="submit" autofocus>取消</button>
+    </form>
   </div>
 </dialog>
 

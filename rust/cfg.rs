@@ -76,7 +76,7 @@ pub fn validate(key: &str, val: &str) -> Result<(), &'static str> {
                 int_ok(val, *lo, *hi)
             }
         }
-        Kind::UnlockMode => matches!(val, "a1" | "a2"),
+        Kind::UnlockMode => matches!(val, "a1" | "a2" | "b"),
         Kind::Curve => {
             let mut prev = i64::MIN;
             let mut count = 0usize;
@@ -138,7 +138,7 @@ fn clamp_cfg(c: &mut Cfg) {
     c.cvchg_shell_inject = if c.cvchg_shell_inject != 0 { 1 } else { 0 };
     c.cvchg_shell_val = c.cvchg_shell_val.clamp(350, 450);
     c.unlock_enable = if c.unlock_enable != 0 { 1 } else { 0 };
-    if c.unlock_mode != "a1" && c.unlock_mode != "a2" {
+    if c.unlock_mode != "a1" && c.unlock_mode != "a2" && c.unlock_mode != "b" {
         c.unlock_mode = "a1".into();
     }
     c.unlock_target_mv = c.unlock_target_mv.clamp(2450, 3300);

@@ -76,6 +76,11 @@ class WebBridgeTests(unittest.TestCase):
         (ddrc_d / 'oplus,ratio_range').write_bytes(b''.join(_st.pack('>I', x) for x in (20, 30, 50, 70, 90)))
         (ddrc_d / 'oplus,temp_range').write_bytes(b''.join(_st.pack('>i', x) for x in (-100, 0, 100, 200, 350)))
         (ddrc_d / 'strategy_ratio_range_min/strategy_temp_4').write_bytes(_st.pack('>4I', 0, 2750, 2900, 0))
+        (sys_d / 'firmware/devicetree/base/soc/pmic-glink/battery-charger/oplus,adsp_gauge').mkdir(parents=True, exist_ok=True)
+        uk = sys_d / 'module/uvctl/parameters'
+        for pname, pval in (('uv_base_mv', '2900\n'), ('uv_target_mv', '2750\n'), ('uv_term_mv', '2600\n'),
+                            ('resume', '0\n'), ('uv_apply', '1\n'), ('adsp_read', '2900\n'), ('adsp_write', '0\n')):
+            write_text(uk / pname, pval)
 
         fakebin = cls.base / 'bin'
         fakebin.mkdir()
@@ -166,7 +171,7 @@ class WebBridgeTests(unittest.TestCase):
             conn.settimeout(5)
             conn.connect(str(self.data / 'control.sock'))
             conn.sendall(b'version\n')
-            self.assertIn(b'v1.1.0', conn.recv(1024))
+            self.assertIn(b'v1.2.0', conn.recv(1024))
 
     def test_02_static_and_auth_boundaries(self):
         for path in ('/version', '/', '/app.js', '/unlock.js', '/style.css'):
@@ -232,20 +237,32 @@ class WebBridgeTests(unittest.TestCase):
         self.assertEqual(sdata['battery']['effective_shutdown_mv'], 2750)
         self.assertTrue(sdata['state']['policy_applied'])
 
-        # Invalid Mode B explicitly rejected on OnePlus 15
-        status, _, bad_b = self.request('/unlock/save?mode=b&mv=2750&ps=0&rs=0', hdrs)
+        # OnePlus 15 Mode B via standalone uvctl.ko (2750 -> derived T=2600mV)
+        status, _, bbody = self.request('/unlock/save?mode=b&mv=2750&ps=0&rs=0', hdrs)
         self.assertEqual(status, 200)
-        self.assertFalse(json.loads(bad_b)['ok'])
+        bdata = json.loads(bbody)
+        self.assertTrue(bdata['ok'])
+        self.assertTrue(bdata['device']['allow_mode_b'])
+        self.assertEqual(bdata['state']['active_mode'], 'b')
+        self.assertTrue(bdata['state']['hw_dirty'])
+        self.assertEqual(bdata['state']['hw_orig_mv'], 2900)
+        self.assertEqual(bdata['state']['hw_written_mv'], 2600)
+
+        # Invalid mode explicitly rejected
+        status, _, bad_m = self.request('/unlock/save?mode=bogus&mv=2750&ps=0&rs=0', hdrs)
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(bad_m)['ok'])
 
         status, _, rbody = self.request('/unlock/recon', hdrs)
         self.assertEqual(status, 200)
-        self.assertIn('super_endurance=Some(2900)', json.loads(rbody)['text'])
+        self.assertIn('allow_mode_b=true', json.loads(rbody)['text'])
 
         status, _, rst_body = self.request('/unlock/restore', hdrs)
         self.assertEqual(status, 200)
         rst_data = json.loads(rst_body)
         self.assertTrue(rst_data['ok'])
         self.assertEqual(rst_data['state']['active_mode'], 'factory')
+        self.assertFalse(rst_data['state']['hw_dirty'])
         self.assertFalse(rst_data['state']['policy_applied'])
 
     def test_04_host_origin_preflight_and_slowloris(self):
@@ -447,8 +464,10 @@ function make(hash = '', store = new Map()) {
   await new Promise(r => setImmediate(r));
   assert.equal(g.nodes.get('#ulVbatUvBig').textContent, '2900');
   assert.equal(g.nodes.get('#ulHero').dataset.mode, 'factory');
+  assert.equal(g.context.window.OP15Unlock.deriveTerm(2750, 2900), 2600);
+  assert.equal(g.context.window.OP15Unlock.deriveTerm(2500, 2900), 2400);
 
-  console.log('PASS OP15Charge WebUI token, KSU io fast-path, native <dialog>, color-scheme, 120Hz curve, Unlock tab & DOM XSS safety');
+  console.log('PASS OP15Charge WebUI token, KSU io fast-path, native <dialog>, color-scheme, 120Hz curve, Unlock Mode A1/A2/B & DOM XSS safety');
 })().catch(e => { console.error(e); process.exitCode = 1; });
 '''
 

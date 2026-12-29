@@ -764,8 +764,7 @@ fn cli_main() -> i32 {
         "unlock-uninstall" => {
             init_common();
             cfg::read_buildprops();
-            unlock::restore_for_shutdown();
-            println!("ok=unlock_restored");
+            println!("ok={}", unlock::uninstall_cleanup());
             return 0;
         }
         "version" => {
