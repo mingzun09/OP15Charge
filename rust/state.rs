@@ -8,8 +8,8 @@
 
 use std::time::Instant;
 
-pub const APP_VER: &str = "v1.0.1";
-pub const APP_VC: i32 = 10001;
+pub const APP_VER: &str = "v1.1.0";
+pub const APP_VC: i32 = 10100;
 
 // ------------------------------------------------------------------- 路径 ----
 #[derive(Default, Clone)]
@@ -88,6 +88,12 @@ pub struct Cfg {
     pub cvchg_bypass_buck: i32,
     pub cvchg_shell_inject: i32,
     pub cvchg_shell_val: i32,
+    // 一加 15 专属电池解容（默认关闭；纯用户态 Mode A1/A2，零 .ko、零写芯片）
+    pub unlock_enable: i32,
+    pub unlock_mode: String,
+    pub unlock_target_mv: i32,
+    pub unlock_no_super_ps: i32,
+    pub unlock_real_soc: i32,
 }
 
 impl Default for Cfg {
@@ -123,6 +129,11 @@ impl Default for Cfg {
             cvchg_bypass_buck: 0,
             cvchg_shell_inject: 0,
             cvchg_shell_val: 360,
+            unlock_enable: 0,
+            unlock_mode: "a1".into(),
+            unlock_target_mv: 2750,
+            unlock_no_super_ps: 0,
+            unlock_real_soc: 0,
         }
     }
 }
@@ -191,6 +202,7 @@ pub struct State {
     pub chg: ChargeState,
     pub cv: crate::cvchg::CvChgState,
     pub chglog: crate::chglog::ChgLogState,
+    pub unlock: crate::unlock::UnlockRuntime,
     pub journal: Vec<JournalEntry>,
     pub conf_mtime: Option<(i64, i64)>,
     pub daemon: bool,
@@ -232,6 +244,7 @@ pub fn state_init() {
         chg: ChargeState { last_pct: -1, ..Default::default() },
         cv: crate::cvchg::CvChgState::default(),
         chglog: crate::chglog::ChgLogState::default(),
+        unlock: crate::unlock::UnlockRuntime::default(),
         journal: Vec::new(),
         conf_mtime: None,
         daemon: false,

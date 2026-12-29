@@ -88,6 +88,7 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
     kv("cfg_cvchg_pdo_hook", c.cvchg_pdo_hook.to_string());
     kv("version", APP_VER.to_string());
     o.push_str(&cvchg_s);
+    o.push_str(&crate::unlock::status_lines());
     o
 }
 
@@ -211,6 +212,7 @@ fn cmd_doctor() -> String {
         if st().chg.suspend.valid { st().chg.suspend.path.clone() } else { "-".into() }
     ));
     o.push_str(&crate::cvchg::doctor_lines());
+    o.push_str(&crate::unlock::doctor_lines());
     o.push_str(&format!("journal entries={}\n", st().journal.len()));
     for e in st().journal.iter().take(20) {
         o.push_str(&format!("  {} <= {}\n", e.path, e.orig));
@@ -322,6 +324,7 @@ fn apply_now() -> String {
     let now = Instant::now();
     crate::refresh_screen(now);
     crate::cvchg::on_config_changed();
+    crate::unlock::on_config_changed();
     if st().c.enable == 0 {
         crate::restore_all();
         st().rt.cur = "off".into();
@@ -380,6 +383,7 @@ pub fn run_cmd(line: &str) -> String {
         }
         "log" => cmd_log(args.get(1).map(|s| atoi_safe(s, 60)).unwrap_or(60)),
         "charge" => cmd_charge(),
+        "unlock" => crate::unlock::handle_cmd(&args[1..]),
         "chglog" => match args.get(1).copied().unwrap_or("list") {
             "list" => crate::chglog::cmd_list(),
             "read" => crate::chglog::cmd_read(args.get(2).copied().unwrap_or("latest")),

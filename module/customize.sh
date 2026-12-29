@@ -9,7 +9,7 @@ if ! command -v abort >/dev/null 2>&1; then
   return 1 2>/dev/null || exit 1
 fi
 [ -n "${MODPATH:-}" ] || abort "MODPATH 为空，安装环境异常"
-ui_print "- 一加15充电 OP15Charge v1.0.1"
+ui_print "- 一加15充电 OP15Charge v1.1.0"
 ABI=$(getprop ro.product.cpu.abi 2>/dev/null)
 SDK=$(getprop ro.build.version.sdk 2>/dev/null)
 [ "$ABI" = "arm64-v8a" ] || abort "仅支持 arm64-v8a；当前 ABI: ${ABI:-unknown}"
@@ -61,7 +61,8 @@ if [ -f "$CONF" ]; then
     cvchg_ufcs_enable=1 cvchg_vooc_enable=1 cvchg_pps_enable=1 cvchg_bypass_buck=0 \
     cvchg_shell_inject=0 cvchg_shell_val=360 \
     charge_ctrl=0 charge_knee_soc=67 charge_temp_wall=50 charge_resume_temp=45 \
-    charge_curve=36:100,38:88,40:78,42:66,44:55,50:50
+    charge_curve=36:100,38:88,40:78,42:66,44:55,50:50 \
+    unlock_enable=0 unlock_mode=a1 unlock_target_mv=2750 unlock_no_super_ps=0 unlock_real_soc=0
   do
     k=${kv%%=*}
     has_key "$k" || missing="${missing}${kv}

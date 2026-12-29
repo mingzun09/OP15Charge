@@ -14,7 +14,7 @@ for script in module/*.sh module/bin/*.sh; do
   [ -f "$script" ] && sh -n "$script"
 done
 NODE_BIN=$(command -v node || command -v node.exe || true)
-[ -n "$NODE_BIN" ] && "$NODE_BIN" --check module/webroot/app.js
+[ -n "$NODE_BIN" ] && "$NODE_BIN" --check module/webroot/app.js && "$NODE_BIN" --check module/webroot/unlock.js
 bash tools/build_arm64.sh
 wrapper=$(mktemp /tmp/op15chg-arm64.XXXXXX)
 trap 'rm -f "$wrapper"' EXIT

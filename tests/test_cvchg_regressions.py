@@ -1009,6 +1009,118 @@ class CvChgTests(unittest.TestCase):
         finally:
             subprocess.run(["sh", str(self.fake.mod / "service.sh"), "stop"], env=self.env, capture_output=True, timeout=15)
 
+    def test_25_op15_unlock_mode_a1_a2_lowvolt_conflict_and_journal(self):
+        """OnePlus 15 unlock: Mode A1/A2, SUPER_ENDURANCE voter detection, low-volt restore guard, conflict fail-closed, and SIGKILL journal restore."""
+        import json
+        vot = self.fake.proc / "oplus-votable"
+        for name, st_txt in (
+            (
+                "GAUGE_SHUTDOWN_VOLTAGE",
+                "GAUGE_SHUTDOWN_VOLTAGE: SPEC_VOTER: en=1 v=2750\n"
+                "GAUGE_SHUTDOWN_VOLTAGE: DEEP_COUNT_VOTER: en=1 v=2750\n"
+                "GAUGE_SHUTDOWN_VOLTAGE: SUPER_ENDURANCE_MODE_VOTER: en=1 v=2900\n"
+                "GAUGE_SHUTDOWN_VOLTAGE: effective=SUPER_ENDURANCE_MODE_VOTER type=Max v=2900\n",
+            ),
+            ("TARGET_SHUTDOWN_VOLTAGE", "TARGET_SHUTDOWN_VOLTAGE: effective=DEEP_COUNT_VOTER type=Max v=2750\n"),
+            (
+                "GAUGE_TERM_VOLTAGE",
+                "GAUGE_TERM_VOLTAGE: DEEP_COUNT_VOTER: en=1 v=3150\n"
+                "GAUGE_TERM_VOLTAGE: effective=DEEP_COUNT_VOTER type=Max v=3150\n",
+            ),
+            ("TARGET_TERM_VOLTAGE", "TARGET_TERM_VOLTAGE: effective=DEEP_COUNT_VOTER type=Max v=3150\n"),
+        ):
+            write_text(vot / name / "force_active", "0\n", mode=0o444)
+            write_text(vot / name / "force_val", "0\n", mode=0o644)
+            write_text(vot / name / "status", st_txt)
+
+        ob = self.fake.sys / "class/oplus_chg/battery"
+        oc_virt = self.fake.sys / "devices/virtual/oplus_chg/common"
+        write_text(ob / "battery_type", "silicon_1\n")
+        write_text(ob / "vbat_uv", "2900\n")
+        write_text(ob / "chip_soc", "50\n")
+        write_text(ob / "battery_rm", "4000\n")
+        write_text(ob / "battery_fcc", "6200\n")
+        write_text(ob / "battery_cc", "306\n")
+        write_text(oc_virt / "deep_dischg_counts", "52\n")
+        write_text(oc_virt / "deep_dischg_count_cali", "0\n")
+
+        ddrc = self.fake.sys / "firmware/devicetree/base/soc/oplus,mms_gauge/ddrc_strategy"
+        (ddrc / "strategy_ratio_range_min").mkdir(parents=True, exist_ok=True)
+        write_u32_be(ddrc.parent / "deep_spec,uv_thr", [2750])
+        write_u32_be(ddrc / "oplus,ratio_range", [20, 30, 50, 70, 90])
+        (ddrc / "oplus,temp_range").write_bytes(b"".join(struct.pack(">i", x) for x in (-100, 0, 100, 200, 350)))
+        write_u32_be(ddrc / "strategy_ratio_range_min/strategy_temp_4", [0, 2750, 2900, 0, 400, 2900, 2910, 1])
+
+        policy_xml = self.tmp / "policy.xml"
+        write_text(policy_xml, "<root><userid userId=\"0\" /></root>\n", mode=0o600)
+        mod_root = self.tmp / "adb_modules"
+        mod_root.mkdir(parents=True, exist_ok=True)
+        self.env["OP15CHG_UNLOCK_MODEL"] = "PLK110"
+        self.env["OP15CHG_UNLOCK_DRY_RUN"] = "1"
+        self.env["OP15CHG_POLICY_XML"] = str(policy_xml)
+        self.env["OP15CHG_MODULES_ROOT"] = str(mod_root)
+
+        self.start_daemon()
+        # 1. Default off: zero writes to 4 voltage votables, detects OP15 + SUPER_ENDURANCE_MODE_VOTER=2900
+        st0 = json.loads(self.cli("unlock", "status"))
+        self.assertTrue(st0["ok"])
+        self.assertTrue(st0["device"]["is_op15"])
+        self.assertTrue(st0["device"]["supported"])
+        self.assertEqual(st0["battery"]["super_endurance_mv"], 2900)
+        self.assertEqual(self.vot_active("GAUGE_SHUTDOWN_VOLTAGE"), "0")
+
+        # 2. Mode A1: overrides SHUTDOWN=2750, preserves 0444, leaves TERM untouched (zero chip write)
+        st_a1 = json.loads(self.cli("unlock", "save", "a1", "2750", "1", "0"))
+        self.assertTrue(st_a1["ok"])
+        self.assertEqual(st_a1["state"]["active_mode"], "a1")
+        self.assertEqual(self.vot_active("GAUGE_SHUTDOWN_VOLTAGE"), "1")
+        self.assertEqual(self.vot_val("GAUGE_SHUTDOWN_VOLTAGE"), "2750")
+        self.assertEqual(self.vot_active("GAUGE_TERM_VOLTAGE"), "0")
+        self.assertTrue(st_a1["state"]["policy_applied"])
+        mode = stat.S_IMODE(os.stat(vot / "GAUGE_SHUTDOWN_VOLTAGE/force_active").st_mode)
+        self.assertEqual(mode, 0o444)
+
+        # 3. Mode A2: locks all 4 votables to 0-cycle factory 2750/2900; low voltage blocks restore cleanly
+        st_a2 = json.loads(self.cli("unlock", "save", "a2", "-", "1", "0"))
+        self.assertTrue(st_a2["ok"])
+        self.assertEqual(st_a2["state"]["active_mode"], "a2")
+        self.assertEqual(self.vot_val("GAUGE_TERM_VOLTAGE"), "2900")
+        write_text(self.fake.sys / "class/power_supply/battery/voltage_now", "3050000\n")
+        r_low = subprocess.run([self.bin, "unlock", "restore"], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(r_low.returncode, 1)
+        j_low = json.loads(r_low.stdout)
+        self.assertEqual(j_low["code"], "restore_blocked")
+        self.assertEqual(self.vot_active("GAUGE_TERM_VOLTAGE"), "1")
+
+        # 4. Safe voltage restores cleanly (and restores policy XML backup)
+        write_text(self.fake.sys / "class/power_supply/battery/voltage_now", "4150000\n")
+        st_rst = json.loads(self.cli("unlock", "restore"))
+        self.assertEqual(st_rst["state"]["active_mode"], "factory")
+        self.assertFalse(st_rst["state"]["policy_applied"])
+        self.assertEqual(self.vot_active("GAUGE_SHUTDOWN_VOLTAGE"), "0")
+        self.assertEqual(self.vot_active("GAUGE_TERM_VOLTAGE"), "0")
+
+        # 5. SIGKILL during Mode A1 -> `op15chg journal-restore` clears 0444 voltage votables cleanly
+        self.cli("unlock", "save", "a1", "2800", "0", "0")
+        self.assertEqual(self.vot_active("GAUGE_SHUTDOWN_VOLTAGE"), "1")
+        self.proc.kill()
+        self.proc.wait()
+        self.proc = None
+        out_jr = self.cli("journal-restore")
+        self.assertIn("restored=", out_jr)
+        self.assertEqual(self.vot_active("GAUGE_SHUTDOWN_VOLTAGE"), "0")
+        self.assertEqual(self.vot_active("TARGET_SHUTDOWN_VOLTAGE"), "0")
+
+        # 6. External uvctl module conflict fails closed with explicit blocked_reason
+        (mod_root / "uvctl").mkdir(parents=True, exist_ok=True)
+        self.start_daemon()
+        st_conf = json.loads(self.cli("unlock", "status"))
+        self.assertFalse(st_conf["device"]["supported"])
+        self.assertEqual(st_conf["device"]["conflict_module"], "module:uvctl")
+        r_blk = subprocess.run([self.bin, "unlock", "save", "a1", "2750", "0", "0"], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(r_blk.returncode, 1)
+        self.assertIn("冲突", json.loads(r_blk.stdout)["error"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

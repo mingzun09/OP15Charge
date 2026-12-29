@@ -10,7 +10,8 @@ if ! sh "$MODDIR/service.sh" stop; then
   done
   sleep 1
 fi
-# 2. 兜底回放持久化还原日志（含 0444 oplus-votable）
+# 2. 兜底回放持久化还原日志（含 0444 oplus-votable）并还原解容策略与 chip_soc 绑定
+[ -x "$MODDIR/bin/op15chg" ] && OP15CHG_DATA="$DATA" OP15CHG_MODDIR="$MODDIR" "$MODDIR/bin/op15chg" unlock-uninstall >/dev/null 2>&1
 [ -x "$MODDIR/bin/op15chg" ] && OP15CHG_DATA="$DATA" OP15CHG_MODDIR="$MODDIR" "$MODDIR/bin/op15chg" journal-restore >/dev/null 2>&1
 # 3. 卸载可逆内核辅助模块（若其他模块正在持有看门狗，rmmod 会安全返回 EBUSY）
 if grep -q '^cvchg ' /proc/modules 2>/dev/null; then

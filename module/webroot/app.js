@@ -71,6 +71,7 @@ function isValidStatus(txt) {
 function isReadOnlyCmd(cmd) {
   return cmd === 'status' || cmd === 'doctor' || cmd === 'charge' || cmd === 'power'
     || cmd === 'journal' || cmd === 'version'
+    || cmd === 'unlock status' || cmd === 'unlock recon' || cmd.startsWith('unlock logs')
     || cmd.startsWith('log') || cmd === 'chglog list' || cmd.startsWith('chglog read');
 }
 function shellQuote(value) {
@@ -156,7 +157,7 @@ let WEB_TOKEN = (() => {
 })();
 
 function httpNeedsToken(path) {
-  return !['/', '/index.html', '/style.css', '/app.js', '/favicon.ico', '/version'].includes(path.split('?')[0]);
+  return !['/', '/index.html', '/style.css', '/app.js', '/unlock.js', '/favicon.ico', '/version'].includes(path.split('?')[0]);
 }
 async function httpGetOn(base, path, ms = 1600) {
   if (httpNeedsToken(path) && !WEB_TOKEN) return 'err=missing_token\n';
@@ -191,6 +192,20 @@ function httpMap(cmd) {
     const [, k, v] = cmd.split(/\s+/);
     return `/set?k=${q(k)}&v=${q(v || '')}`;
   }
+  if (cmd === 'unlock status') return '/unlock/status';
+  if (cmd === 'unlock recon') return '/unlock/recon';
+  if (cmd === 'unlock clear-logs') return '/unlock/clear-logs';
+  if (cmd === 'unlock restore') return '/unlock/restore';
+  if (cmd === 'unlock restore force') return '/unlock/restore?force=1';
+  if (cmd.startsWith('unlock logs')) return '/unlock/logs?n=' + (cmd.split(/\s+/)[2] || 120);
+  if (cmd.startsWith('unlock toggle ')) {
+    const parts = cmd.split(/\s+/);
+    return `/unlock/toggle?k=${q(parts[2] || '')}&v=${q(parts[3] || '')}`;
+  }
+  if (cmd.startsWith('unlock save ')) {
+    const parts = cmd.split(/\s+/);
+    return `/unlock/save?mode=${q(parts[2] || '-')}&mv=${q(parts[3] || '-')}&ps=${q(parts[4] || '-')}&rs=${q(parts[5] || '-')}`;
+  }
   return null;
 }
 
@@ -201,7 +216,7 @@ async function api(cmd) {
   if (TRANSPORT === 'http') {
     const m = httpMap(cmd);
     if (!m) return hasKsuExec() ? execApi(cmd) : null;
-    const slow = m.startsWith('/doctor') || m.startsWith('/log') || m.startsWith('/chglog');
+    const slow = m.startsWith('/doctor') || m.startsWith('/log') || m.startsWith('/chglog') || m.startsWith('/unlock');
     const r = await httpGet(m, slow ? 8000 : 1600);
     if ((r === null || /^err=(unauthorized|http_403)/m.test(r)) && hasKsuExec() && isReadOnlyCmd(cmd)) {
       if (r && /^err=(unauthorized|http_403)/m.test(r)) { WEB_TOKEN = ''; KSU_HTTP = false; }
@@ -1439,7 +1454,7 @@ if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElemen
 }
 
 /* -------------------------------------------------------------------- 交互 */
-const DOCK_ORDER = ['monitor', 'control', 'settings'];
+const DOCK_ORDER = ['monitor', 'control', 'unlock', 'settings'];
 function showTab(name) {
   const idx = DOCK_ORDER.indexOf(name);
   if (idx < 0) return;
@@ -1448,7 +1463,12 @@ function showTab(name) {
     const el = $('#tab-' + t);
     if (el) el.classList.toggle('hidden', t !== name);
   });
-  $$('.dock-btn').forEach((b) => b.classList.toggle('on', b.dataset.tab === name));
+  $$('.dock-btn').forEach((b) => {
+    const on = b.dataset.tab === name;
+    b.classList.toggle('on', on);
+    if (on) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
+  });
   const dock = $('#dock');
   if (dock && dock.style && typeof dock.style.setProperty === 'function') {
     dock.style.setProperty('--dock-idx', String(idx));
@@ -1458,8 +1478,26 @@ function showTab(name) {
     chgBaseDirty = true;
     if (!chgLoaded) loadChgSessions(true);
     else scheduleChartDraw();
+  } else if (name === 'unlock' && window.OP15Unlock && typeof window.OP15Unlock.onEnter === 'function') {
+    window.OP15Unlock.onEnter();
   }
 }
+
+window.OP15Bridge = {
+  api,
+  toast,
+  openModal,
+  closeModal,
+  dom,
+  setText,
+  replaceDom,
+  syncSliderTrack,
+  setSegIdx,
+  showTab,
+  getTransport: () => TRANSPORT,
+  isDemo: () => TRANSPORT === 'demo',
+  refreshMain: () => refresh()
+};
 
 $$('.dock-btn').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)));
 $$('#themeSeg button').forEach((b) => b.addEventListener('click', () => {
@@ -1747,6 +1785,11 @@ document.addEventListener('visibilitychange', () => {
 
 (async () => {
   if (DEMO) { TRANSPORT = 'demo'; showBlocker(false); }
+  const hashTab = String(location.hash || '').replace(/^#/, '').split('&')[0];
+  if (DOCK_ORDER.includes(hashTab)) showTab(hashTab);
   await refresh();
+  if (activeTab === 'unlock' && window.OP15Unlock && typeof window.OP15Unlock.refresh === 'function') {
+    window.OP15Unlock.refresh();
+  }
   startPoll();
 })();

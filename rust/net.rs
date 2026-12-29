@@ -575,6 +575,7 @@ fn http_handle_bg(stream: TcpStream, ctx: &ServerCtx) {
         "/" | "/index.html" => return serve_file(&mut s, &ctx.web_dir, ctx.http_port, "index.html"),
         "/style.css" => return serve_file(&mut s, &ctx.web_dir, ctx.http_port, "style.css"),
         "/app.js" => return serve_file(&mut s, &ctx.web_dir, ctx.http_port, "app.js"),
+        "/unlock.js" => return serve_file(&mut s, &ctx.web_dir, ctx.http_port, "unlock.js"),
         "/favicon.ico" => return send(&mut s, "204 No Content", b"", "image/x-icon", "max-age=86400"),
         "/version" => return text(&mut s, "200 OK", &format!("{} ({})\n", APP_VER, APP_VC)),
         _ => {}
@@ -604,8 +605,34 @@ fn http_handle_bg(stream: TcpStream, ctx: &ServerCtx) {
             (Some(k), Some(v)) => format!("set {} {}", k, v),
             _ => return text(&mut s, "400 Bad Request", "err=bad_query\n"),
         },
+        "/unlock/status" => "unlock status".into(),
+        "/unlock/recon" => "unlock recon".into(),
+        "/unlock/logs" => format!("unlock logs {}", q(query, "n").map(|v| atoi_safe(&v, 120)).unwrap_or(120)),
+        "/unlock/clear-logs" => "unlock clear-logs".into(),
+        "/unlock/restore" => {
+            if q(query, "force").as_deref() == Some("1") {
+                "unlock restore force".into()
+            } else {
+                "unlock restore".into()
+            }
+        }
+        "/unlock/toggle" => match (q(query, "k"), q(query, "v")) {
+            (Some(k), Some(v)) => format!("unlock toggle {} {}", k, v),
+            _ => return text(&mut s, "400 Bad Request", "err=bad_query\n"),
+        },
+        "/unlock/save" => format!(
+            "unlock save {} {} {} {}",
+            q(query, "mode").unwrap_or_else(|| "-".into()),
+            q(query, "mv").unwrap_or_else(|| "-".into()),
+            q(query, "ps").unwrap_or_else(|| "-".into()),
+            q(query, "rs").unwrap_or_else(|| "-".into())
+        ),
         _ => return text(&mut s, "404 Not Found", "err=not_found\n"),
     };
     let out = dispatch_to_main(ctx, cmd);
-    text(&mut s, "200 OK", &out);
+    if path.starts_with("/unlock/") {
+        send(&mut s, "200 OK", out.as_bytes(), "application/json; charset=utf-8", "no-store");
+    } else {
+        text(&mut s, "200 OK", &out);
+    }
 }

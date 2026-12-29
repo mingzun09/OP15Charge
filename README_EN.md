@@ -2,7 +2,7 @@
 
 # ⚡ OP15Charge
 
-**Standalone Multi-Protocol 120W CV Fast-Charging, Velocity-PI Thermal Closed-Loop & 120Hz Charging Curve Logger for OnePlus 15 (Snapdragon SM8850 / ColorOS 17 / 7300mAh 2S Silicon-Carbon)**
+**Standalone Multi-Protocol 120W CV Fast-Charging, Velocity-PI Thermal Closed-Loop, 120Hz Curve Logger & Userspace Battery Unlock for OnePlus 15 (Snapdragon SM8850 / ColorOS 17 / 7300mAh 2S Silicon-Carbon)**
 
 [简体中文](./README.md) | **English**
 
@@ -42,9 +42,11 @@
 - **📈 120Hz Full-Protocol Charging Curve Logger**
   - Automatically logs 9-column CSV sessions for both stock and closed-loop charging (timestamp, SOC, cell voltage, current, temp, VBUS, protocol, target current, events).
   - Authoritative 3-state power model accurately separates **Unplugged / Fast Charging / PC USB Net Discharge**, preventing false consumption logs when unplugged; computes trapezoidal `Ah`, `Wh`, estimated pack capacity, and event markers.
-- **🎨 Dedicated ColorOS 17 Charging WebUI**
-  - Focused 3-tab interface: **Live Curve** (breathing aurora hero card, 120Hz double-buffered Canvas scrub chart, 6 KPIs), **Control Strategy** (closed-loop toggles, thermal slider, protocol & hook switches, legacy only-lower limiter), and **Diagnostics & Settings** (power snapshot, doctor, live log, charging-aware soft handover dialogs, 3-state system/light/dark theme).
-  - Supports KernelSU v2 zero-shell `ksu.io()` loopback HTTP (`127.0.0.1:7892`) with automatic fallback to `ksu.exec` and Magisk browser mode; strictly zero `innerHTML` with `Host`/`Origin`/`X-OP15Chg-Token`/`CSP` hardening.
+- **🔋 OnePlus 15 Pure-Userspace Battery Unlock (`v1.1.0`, Dedicated Page)**
+  - **Zero `.ko` · Zero Gauge Chip Write · 100% Reversible**: Ported from [aapplle/op13-battery-unlock](https://github.com/aapplle/op13-battery-unlock) specifically for OnePlus 15 (`PLK110`/`CPH2745`/`CPH2747`) with native big-endian DTBO parsing (top-level 6-band `oplus,mms_gauge/ddrc_strategy`, `deep_spec,uv_thr=2750mV`) and 16 structural poison guards.
+  - **Counters `SUPER_ENDURANCE_MODE_VOTER` (2900mV) & Progressive DDRC**: Supports **Mode A1** (custom shutdown cutoff `2750–3050mV`, zero term-voltage writes) and **Mode A2** (locks all 4 voltage votables to factory 0-cycle `2750/2900mV`), fully journaled in `.restore.journal` with external `uvctl`/`uv2800` conflict fail-closed blocking, low-voltage restore guard, optional 1% super-power-saving block (`oplusdevicepolicy` XML backup/restore), and read-only `recon`.
+- **🎨 Dedicated 4-Tab ColorOS 17 WebUI**
+  - Clean 4-tab floating dock: **Live Curve**, **Control Strategy**, **Battery Unlock** (dedicated `#tab-unlock` page + standalone `unlock.js` controller, reachable via `#unlock`), and **Diagnostics & Settings**; strictly zero `innerHTML` with `Host`/`Origin`/`X-OP15Chg-Token`/`CSP` hardening.
 - **🛡️ Reliable Boot Autostart & Recents-Swipe Immunity (`v1.0.1`)**
   - Built-in `op15chg _detach` double-fork helper and `escape_app_cgroup()` migrate both supervisor and daemon out of the Root manager's Android `cgroup v2` (`/sys/fs/cgroup/apps/uid_*/pid_*`) and ColorOS `/dev/freezer`, `/dev/cpuset`, `/dev/cpuctl`, and `/dev/blkio` slices back to root `cgroup.procs`, while ignoring `SIGHUP`, clearing `PR_SET_PDEATHSIG`, closing leaked FDs, and setting `oom_score_adj=-1000`. Swiping KernelSU / APatch Manager away from Recents will never trigger `cgroup.kill` or Hans freeze against the daemon.
   - `$DATA/stop` tracks kernel `boot_id` and automatically clears stale stop markers after installation or across reboots while strictly honoring manager `disable`/`remove` states.
@@ -104,6 +106,10 @@ $CTL charge                        # Charging controller & kernel hook counters
 $CTL power                         # /sys/class/power_supply snapshot
 $CTL chglog list                   # List recorded CSV charging sessions
 $CTL chglog read latest            # Inspect latest session & trapezoidal Ah/Wh KPIs
+$CTL unlock status                 # OnePlus 15 battery unlock telemetry JSON (4 votables/DTBO/real FCC)
+$CTL unlock save a1 2750 1 0       # Apply Mode A1 2750mV cutoff + block 1% super power saving
+$CTL unlock restore                # Restore factory unlock settings only (keeps CV charging untouched)
+$CTL unlock recon                  # Sanitized read-only hardware reconnaissance report
 $CTL set cvchg_enable 1            # Enable multi-protocol CV closed-loop (0 = off)
 $CTL set cvchg_thermal_target 460  # Set thermal target to 46.0°C (350–490)
 $CTL restore                       # Safe soft handover & disable
@@ -126,5 +132,5 @@ This runs `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, x8
 
 ## 🙏 Acknowledgements & License
 
-- CV closed-loop design and curve analytics inspired by [aapplle/op13-cvchg](https://github.com/aapplle/op13-cvchg); OnePlus 15 DT/kernel interfaces audited against [OnePlusOSS/android_kernel_oneplus_sm8850](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850) and live PLK110 ColorOS 17 telemetry; extracted from [mingzun09/FeatherTune](https://github.com/mingzun09/FeatherTune).
+- CV closed-loop design and curve analytics inspired by [aapplle/op13-cvchg](https://github.com/aapplle/op13-cvchg); battery unlock ported from [aapplle/op13-battery-unlock](https://github.com/aapplle/op13-battery-unlock); OnePlus 15 DT/kernel interfaces audited against [OnePlusOSS/android_kernel_oneplus_sm8850](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850) and live PLK110 ColorOS 17 telemetry; extracted from [mingzun09/FeatherTune](https://github.com/mingzun09/FeatherTune).
 - Licensed under [GPL-3.0](./LICENSE). Fast-charging overrides involve battery hardware safety; never bypass device-tree voltage or thermal protections. Use at your own risk.

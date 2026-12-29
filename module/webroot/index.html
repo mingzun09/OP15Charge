@@ -16,7 +16,7 @@
     <div class="topbar-main">
       <div class="title-row">
         <h1>一加15充电</h1>
-        <span class="ver-badge">v1.0</span>
+        <span class="ver-badge">v1.1</span>
       </div>
       <p class="subtitle" id="subtitle">OP15Charge · 正在读取电池与协议…</p>
     </div>
@@ -279,7 +279,138 @@
     </div>
   </section>
 
-  <!-- ================= Tab 3：诊断与设置 ================= -->
+  <!-- ================= Tab 3：一加 15 专属电池解容独立页面 ================= -->
+  <section class="view hidden" id="tab-unlock" aria-label="一加 15 电池解容">
+    <!-- 阻塞 / 冲突 / 非一加 15 提示横幅 -->
+    <div class="surface unlock-banner hidden" id="ulWarnBanner" role="status">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/></svg>
+      <div class="row-copy">
+        <b id="ulWarnTitle">安全提示</b>
+        <span id="ulWarnDesc"></span>
+      </div>
+    </div>
+
+    <!-- 解容状态主卡 -->
+    <section class="surface unlock-hero" id="ulHero" data-mode="factory">
+      <div class="unlock-hero-top">
+        <div>
+          <span class="eyebrow">一加 15 关机截止电压 &amp; DDRC 解容</span>
+          <div class="watt-readout">
+            <b id="ulVbatUvBig">—</b><span>mV</span>
+          </div>
+          <span class="chg-mode-hint" id="ulHeroSub">正在读取一加 15 电量计与投票器…</span>
+        </div>
+        <div class="chg-pills">
+          <span class="proto-pill idle" id="ulModePill">读取中</span>
+          <span class="badge" id="ulDevTag">PLK110</span>
+        </div>
+      </div>
+
+      <div class="unlock-feedback hidden" id="ulFeedback" role="status" aria-live="polite">
+        <b id="ulFeedbackTitle">执行结果</b>
+        <span id="ulFeedbackMsg"></span>
+      </div>
+
+      <div class="unlock-hero-actions">
+        <button class="cos-btn primary" id="btnUlPrimary" type="button">启用解容</button>
+        <button class="cos-btn ghost" id="btnUlRefresh" type="button">刷新状态</button>
+      </div>
+
+      <div class="kpi-grid unlock-kpi" id="ulKpiGrid">
+        <div class="kpi-cell"><span>生效投票源</span><b id="ulKpiEffSrc">—</b><small id="ulKpiSeNote">检测 SUPER_ENDURANCE</small></div>
+        <div class="kpi-cell"><span>电芯电压 / 温度</span><b id="ulKpiVolt">—</b><small id="ulKpiSoc">UI SOC — · 芯片 —</small></div>
+        <div class="kpi-cell"><span>剩余 / 真实 FCC</span><b id="ulKpiFcc">—</b><small id="ulKpiFccSrc">来源 —</small></div>
+        <div class="kpi-cell"><span>循环 / 深放 &amp; 原厂档</span><b id="ulKpiCycle">—</b><small id="ulKpiOrigDdrc">DTBO —</small></div>
+      </div>
+    </section>
+
+    <div class="sec-hd"><span>解容策略与安全调压（纯用户态 · 零写芯片）</span></div>
+    <section class="surface pad-card unlock-cfg-card">
+      <div class="cos-seg" id="ulModeSeg" data-count="2" role="group" aria-label="解容运行模式">
+        <span class="seg-thumb" aria-hidden="true"></span>
+        <button class="on" data-ul-mode="a1" type="button">Mode A1 · 改关机电压</button>
+        <button data-ul-mode="a2" type="button">Mode A2 · 去渐进锁容</button>
+      </div>
+      <p class="hint ul-mode-note" id="ulModeNote">Mode A1 仅覆写关机投票器，零写芯片、免内核模块，立即压制一加 15 的 SUPER_ENDURANCE (2900mV) 与老化抬压。</p>
+
+      <!-- Mode A1 关机电压滑块 -->
+      <div class="ul-slider-box" id="ulSliderBox">
+        <div class="slider-top">
+          <div>
+            <span class="row-title">目标关机截止电压</span>
+            <span class="row-sub" id="ulRangeNote">一加 15 安全区间 2750–3050 mV（步进 10 mV）</span>
+          </div>
+          <b class="slider-val" id="ulVoltVal">2750 mV</b>
+        </div>
+        <input class="cos-range" type="range" id="ulVoltSlider" min="2750" max="3050" step="10" value="2750" aria-label="目标关机截止电压" aria-valuetext="2750 毫伏">
+        <div class="range-marks"><span id="ulMarkMin">2750 mV</span><span id="ulMarkMid">标称下限 2750 mV</span><span id="ulMarkMax">3050 mV</span></div>
+        <div class="preset-row" id="ulPresets" role="group" aria-label="快捷电压预设"></div>
+      </div>
+
+      <!-- Mode A2 锁定出厂 0 循环说明卡 -->
+      <div class="a2-box hidden" id="ulA2Box">
+        <div class="a2-grid">
+          <div class="a2-cell"><span>锁定关机电压（vbat0）</span><b id="ulA2V0">2750 mV</b></div>
+          <div class="a2-cell"><span>锁定终止电压（vbat1）</span><b id="ulA2V1">2900 mV</b></div>
+        </div>
+        <p class="hint">按一加 15 设备树 0 循环出厂表锁定全部 4 路电压投票器，屏蔽循环/深放导致的渐进锁容，无需修改循环计数。</p>
+      </div>
+    </section>
+
+    <section class="surface list-card">
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">禁止 1% 超级省电</span>
+          <span class="row-sub" id="ulPolicySub">通过 oplusdevicepolicy 阻止低电量强制切入超级省电（自动备份 XML，还原零残留）</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" id="ulSwPolicy" aria-label="禁止 1% 超级省电"><i></i></label>
+      </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">真实电量显示（chip_soc）</span>
+          <span class="row-sub" id="ulRealSocSub">纯用户态解容下建议保持关闭，防止芯片 SOC 先到 0% 触发 Android 提前关机</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" id="ulSwRealSoc" aria-label="真实电量显示"><i></i></label>
+      </div>
+    </section>
+
+    <div class="unlock-actions">
+      <button class="cos-btn primary full" id="btnUlApply" type="button">应用并保存解容配置</button>
+      <button class="cos-btn danger full" id="btnUlRestore" type="button">仅恢复原厂解容参数</button>
+    </div>
+
+    <div class="sec-hd"><span>4 路电压投票器实时状态</span></div>
+    <section class="surface list-card" id="ulVotList">
+      <div class="empty">正在读取 /proc/oplus-votable…</div>
+    </section>
+
+    <div class="sec-hd"><span>解容诊断与日志</span></div>
+    <section class="surface list-card">
+      <button class="list-row action-row" id="btnUlRecon" type="button">
+        <span class="act-ico green"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg></span>
+        <div class="row-copy">
+          <span class="row-title">硬件侦察（recon）</span>
+          <span class="row-sub">只读脱敏采集一加 15 DTBO 6 温区、投票器与电芯基线</span>
+        </div>
+        <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
+      <button class="list-row action-row" id="btnUlLogs" type="button">
+        <span class="act-ico amber"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg></span>
+        <div class="row-copy">
+          <span class="row-title">解容运行日志</span>
+          <span class="row-sub" id="ulLogCountSub">最近解容应用、还原与告警记录</span>
+        </div>
+        <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
+    </section>
+
+    <div class="surface tip-banner">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10v6M12 7h.01"/></svg>
+      <p>面向一加 15（7300mAh 2S 硅碳 / ADSP QBG），本页面仅开放<strong>免 <code>.ko</code>、零写芯片</strong>的 Mode A1/A2，不加载额外内核模块，不干扰 <code>cvchg.ko</code> 快充闭环；全部投票写入记入 <code>.restore.journal</code>，停用或卸载 100% 自动归还原厂。</p>
+    </div>
+  </section>
+
+  <!-- ================= Tab 4：诊断与设置 ================= -->
   <section class="view hidden" id="tab-settings">
     <div class="sec-hd first"><span>控制与诊断</span></div>
     <section class="surface list-card">
@@ -349,24 +480,28 @@
     <section class="surface about-card">
       <div class="about-top">
         <b>一加15充电 · OP15Charge</b>
-        <span class="badge on">v1.0.1</span>
+        <span class="badge on">v1.1.0</span>
       </div>
-      <p class="hint">从 FeatherTune 完整剥离打造的纯充电独立模块：面向一加 15（SM8850 / 7300mAh 2S 硅碳电芯 / ColorOS 17），提供 UFCS 120W 极速爬坡与 13 门禁峰值维持、PPS 恒压、速度型 PI 温控闭环、可逆 <code>cvchg.ko</code>（含 <code>/dev/cvchg_ctl</code> 崩溃看门狗）与全协议 120Hz 充电曲线记录，不触碰 CPU 调度与系统分区。</p>
+      <p class="hint">从 FeatherTune 剥离打造并集成一加 15 专属电池解容的纯充电独立模块：面向一加 15（SM8850 / 7300mAh 2S 硅碳电芯 / ColorOS 17），提供 UFCS 120W 极速爬坡与 13 门禁峰值维持、PPS 恒压、速度型 PI 温控闭环、可逆 <code>cvchg.ko</code>（含 <code>/dev/cvchg_ctl</code> 崩溃看门狗）、120Hz 充电曲线记录与纯用户态电池解容（Mode A1/A2），不触碰 CPU 调度与系统分区。</p>
       <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / Magisk / APatch<br>控制通道：内核直连 / <code>http://127.0.0.1:7892/</code></p>
     </section>
   </section>
 </div>
 
-<!-- ================= ColorOS 17 悬浮液态胶囊底栏（3 栏独立合成层） ================= -->
+<!-- ================= ColorOS 17 悬浮液态胶囊底栏（4 栏独立合成层） ================= -->
 <nav class="floating-dock" id="dock" aria-label="主导航">
   <span class="dock-pill" aria-hidden="true"></span>
-  <button class="dock-btn on" data-tab="monitor" type="button">
+  <button class="dock-btn on" data-tab="monitor" type="button" aria-current="page">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg>
     <span>实时曲线</span>
   </button>
   <button class="dock-btn" data-tab="control" type="button">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4"/></svg>
     <span>控充策略</span>
+  </button>
+  <button class="dock-btn" data-tab="unlock" type="button">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="16" height="10" rx="2.5"/><path d="M21 10v4"/><path d="M7 12h8M11 9.5v5"/></svg>
+    <span>电池解容</span>
   </button>
   <button class="dock-btn" data-tab="settings" type="button">
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M18.4 5.6l-1.8 1.8M7.4 16.6l-1.8 1.8"/></svg>
@@ -414,6 +549,37 @@
   </div>
 </dialog>
 
+<!-- ================= 原生 <dialog> 4：仅恢复原厂解容确认 ================= -->
+<dialog class="sheet-dialog" id="ulRestoreDialog" aria-labelledby="ulRestoreTitle">
+  <div class="sheet-card">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-head"><h1 id="ulRestoreTitle">恢复原厂解容参数</h1></div>
+    <p class="sheet-desc" id="ulRestoreMsg">将释放 4 路电压投票器覆写、解绑真实电量并还原 1% 超级省电策略（不会影响快充温控闭环）。</p>
+    <form class="sheet-actions" method="dialog">
+      <button class="cos-btn danger full" value="confirm" type="submit" id="btnUlRestoreConfirm">确认恢复原厂</button>
+      <button class="cos-btn ghost full" value="cancel" type="submit" autofocus>取消</button>
+    </form>
+  </div>
+</dialog>
+
+<!-- ================= 原生 <dialog> 5：解容侦察报告 / 日志查看 ================= -->
+<dialog class="sheet-dialog" id="ulTextDialog" closedby="any" aria-labelledby="ulTextDialogTitle">
+  <div class="sheet-card">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-head">
+      <h1 id="ulTextDialogTitle">详情</h1>
+      <div class="sheet-head-btns">
+        <button class="pill-mini hidden" id="btnUlDialogClear" type="button">清空</button>
+        <form method="dialog">
+          <button class="pill-mini" value="cancel" type="submit">关闭</button>
+        </form>
+      </div>
+    </div>
+    <pre class="dialog-pre" id="ulTextDialogPre">读取中…</pre>
+  </div>
+</dialog>
+
 <script src="app.js" defer></script>
+<script src="unlock.js" defer></script>
 </body>
 </html>

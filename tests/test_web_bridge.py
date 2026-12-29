@@ -34,7 +34,7 @@ class WebBridgeTests(unittest.TestCase):
         cls.data.mkdir()
         shutil.copyfile(ROOT / 'module/etc/config.ini', cls.data / 'config.ini')
 
-        # Minimal fake sysfs/procfs battery & boot_id
+        # Minimal fake sysfs/procfs battery, boot_id & OnePlus 15 unlock votables + DTBO
         sys_d = cls.fake / 'sys'
         proc_d = cls.fake / 'proc'
         write_text(sys_d / 'class/backlight/panel0-backlight/brightness', '500\n')
@@ -46,6 +46,36 @@ class WebBridgeTests(unittest.TestCase):
         write_text(sys_d / 'class/power_supply/battery/current_now', '250000\n')
         write_text(sys_d / 'class/power_supply/usb/online', '0\n')
         write_text(proc_d / 'sys/kernel/random/boot_id', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n')
+        write_text(sys_d / 'class/oplus_chg/battery/battery_type', 'silicon_1\n')
+        write_text(sys_d / 'class/oplus_chg/battery/vbat_uv', '2900\n')
+        write_text(sys_d / 'class/oplus_chg/battery/chip_soc', '65\n')
+        write_text(sys_d / 'class/oplus_chg/battery/battery_rm', '4200\n')
+        write_text(sys_d / 'class/oplus_chg/battery/battery_fcc', '6200\n')
+        write_text(sys_d / 'class/oplus_chg/battery/battery_cc', '306\n')
+        write_text(sys_d / 'devices/virtual/oplus_chg/common/deep_dischg_counts', '52\n')
+        write_text(sys_d / 'devices/virtual/oplus_chg/common/deep_dischg_count_cali', '0\n')
+        for vname, st_txt in (
+            ('GAUGE_SHUTDOWN_VOLTAGE',
+             'GAUGE_SHUTDOWN_VOLTAGE: SPEC_VOTER: en=1 v=2750\n'
+             'GAUGE_SHUTDOWN_VOLTAGE: DEEP_COUNT_VOTER: en=1 v=2750\n'
+             'GAUGE_SHUTDOWN_VOLTAGE: SUPER_ENDURANCE_MODE_VOTER: en=1 v=2900\n'
+             'GAUGE_SHUTDOWN_VOLTAGE: effective=SUPER_ENDURANCE_MODE_VOTER type=Max v=2900\n'),
+            ('TARGET_SHUTDOWN_VOLTAGE', 'TARGET_SHUTDOWN_VOLTAGE: effective=DEEP_COUNT_VOTER type=Max v=2750\n'),
+            ('GAUGE_TERM_VOLTAGE', 'GAUGE_TERM_VOLTAGE: DEEP_COUNT_VOTER: en=1 v=2900\nGAUGE_TERM_VOLTAGE: effective=DEEP_COUNT_VOTER type=Max v=2900\n'),
+            ('TARGET_TERM_VOLTAGE', 'TARGET_TERM_VOLTAGE: effective=DEEP_COUNT_VOTER type=Max v=2900\n'),
+        ):
+            vd = proc_d / 'oplus-votable' / vname
+            write_text(vd / 'force_val', '0\n')
+            write_text(vd / 'force_active', '0\n')
+            os.chmod(vd / 'force_active', 0o444)
+            write_text(vd / 'status', st_txt)
+        import struct as _st
+        ddrc_d = sys_d / 'firmware/devicetree/base/soc/oplus,mms_gauge/ddrc_strategy'
+        (ddrc_d / 'strategy_ratio_range_min').mkdir(parents=True, exist_ok=True)
+        (ddrc_d.parent / 'deep_spec,uv_thr').write_bytes(_st.pack('>I', 2750))
+        (ddrc_d / 'oplus,ratio_range').write_bytes(b''.join(_st.pack('>I', x) for x in (20, 30, 50, 70, 90)))
+        (ddrc_d / 'oplus,temp_range').write_bytes(b''.join(_st.pack('>i', x) for x in (-100, 0, 100, 200, 350)))
+        (ddrc_d / 'strategy_ratio_range_min/strategy_temp_4').write_bytes(_st.pack('>4I', 0, 2750, 2900, 0))
 
         fakebin = cls.base / 'bin'
         fakebin.mkdir()
@@ -69,6 +99,10 @@ class WebBridgeTests(unittest.TestCase):
             OP15CHG_DEV_ROOT=str(cls.fake / 'dev'),
             OP15CHG_WEBROOT=str(ROOT / 'module/webroot'),
             OP15CHG_HTTP_PORT=str(cls.port),
+            OP15CHG_UNLOCK_MODEL='PLK110',
+            OP15CHG_UNLOCK_DRY_RUN='1',
+            OP15CHG_POLICY_XML=str(cls.base / 'policy.xml'),
+            OP15CHG_MODULES_ROOT=str(cls.base / 'modules'),
             PATH=str(fakebin) + ':' + os.environ.get('PATH', ''),
         )
         cls.process = None
@@ -132,10 +166,10 @@ class WebBridgeTests(unittest.TestCase):
             conn.settimeout(5)
             conn.connect(str(self.data / 'control.sock'))
             conn.sendall(b'version\n')
-            self.assertIn(b'v1.0.1', conn.recv(1024))
+            self.assertIn(b'v1.1.0', conn.recv(1024))
 
     def test_02_static_and_auth_boundaries(self):
-        for path in ('/version', '/', '/app.js', '/style.css'):
+        for path in ('/version', '/', '/app.js', '/unlock.js', '/style.css'):
             status, headers, body = self.request(path)
             self.assertEqual(status, 200, path)
             self.assertNotEqual(headers.get('Access-Control-Allow-Origin'), '*')
@@ -145,7 +179,9 @@ class WebBridgeTests(unittest.TestCase):
             self.assertNotIn(self.token, body)
         for path in ('/status', '/charge', '/power', '/doctor', '/log', '/journal', '/chglog',
                      '/chglog/read?f=latest', '/chglog/del?f=chg_20260101_000000.csv',
-                     '/set?k=cvchg_thermal_target&v=440', '/apply', '/restore'):
+                     '/set?k=cvchg_thermal_target&v=440', '/apply', '/restore',
+                     '/unlock/status', '/unlock/recon', '/unlock/logs', '/unlock/clear-logs',
+                     '/unlock/save?mode=a1&mv=2750&ps=0&rs=0', '/unlock/toggle?k=enabled&v=1', '/unlock/restore'):
             for hdrs in ({}, {'X-OP15Chg-Token': '0' * 64}):
                 status, _, body = self.request(path, hdrs)
                 self.assertEqual(status, 403, path)
@@ -178,6 +214,39 @@ class WebBridgeTests(unittest.TestCase):
         self.assertEqual(status, 200)
         status, _, st_on = self.request('/status', hdrs)
         self.assertIn('profile=active', st_on)
+
+        # Dedicated OnePlus 15 unlock HTTP endpoints
+        status, uh, ubody = self.request('/unlock/status', hdrs)
+        self.assertEqual(status, 200)
+        self.assertIn('application/json', uh.get('Content-Type', ''))
+        udata = json.loads(ubody)
+        self.assertTrue(udata['ok'])
+        self.assertTrue(udata['device']['is_op15'])
+        self.assertEqual(udata['battery']['super_endurance_mv'], 2900)
+
+        status, _, sbody = self.request('/unlock/save?mode=a1&mv=2750&ps=1&rs=0', hdrs)
+        self.assertEqual(status, 200)
+        sdata = json.loads(sbody)
+        self.assertTrue(sdata['ok'])
+        self.assertEqual(sdata['state']['active_mode'], 'a1')
+        self.assertEqual(sdata['battery']['effective_shutdown_mv'], 2750)
+        self.assertTrue(sdata['state']['policy_applied'])
+
+        # Invalid Mode B explicitly rejected on OnePlus 15
+        status, _, bad_b = self.request('/unlock/save?mode=b&mv=2750&ps=0&rs=0', hdrs)
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(bad_b)['ok'])
+
+        status, _, rbody = self.request('/unlock/recon', hdrs)
+        self.assertEqual(status, 200)
+        self.assertIn('super_endurance=Some(2900)', json.loads(rbody)['text'])
+
+        status, _, rst_body = self.request('/unlock/restore', hdrs)
+        self.assertEqual(status, 200)
+        rst_data = json.loads(rst_body)
+        self.assertTrue(rst_data['ok'])
+        self.assertEqual(rst_data['state']['active_mode'], 'factory')
+        self.assertFalse(rst_data['state']['policy_applied'])
 
     def test_04_host_origin_preflight_and_slowloris(self):
         for host in ('localhost', '127.0.0.1', '[::1]', f'127.0.0.1:{self.port}'):
@@ -213,7 +282,8 @@ class WebBridgeTests(unittest.TestCase):
 JS_TEST = r'''
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
-const source = SOURCE;
+const source = __APP_SRC__;
+const unlockSource = __UNLOCK_SRC__;
 function make(hash = '', store = new Map()) {
   const timers = new Map(), messages = [], requests = [], nodes = new Map(), ls = new Map();
   let serial = 0;
@@ -276,6 +346,7 @@ function make(hash = '', store = new Map()) {
   };
   vm.createContext(context);
   vm.runInContext(source.slice(0, source.indexOf('let pollTimer = null;')), context);
+  vm.runInContext(unlockSource, context);
   vm.runInContext("toast=(message)=>messages.push(message);", context);
   const origRefresh = context.refresh;
   vm.runInContext("refresh=async()=>{};", context);
@@ -292,6 +363,11 @@ function make(hash = '', store = new Map()) {
   assert.equal(a.run("httpMap('power')"), '/power');
   assert.equal(a.run("httpMap('chglog list')"), '/chglog');
   assert.equal(a.run("httpMap('chglog read chg_20261228_020000.csv')"), '/chglog/read?f=chg_20261228_020000.csv');
+  assert.equal(a.run("httpMap('unlock status')"), '/unlock/status');
+  assert.equal(a.run("httpMap('unlock save a1 2750 1 0')"), '/unlock/save?mode=a1&mv=2750&ps=1&rs=0');
+  assert.equal(a.run("httpMap('unlock restore force')"), '/unlock/restore?force=1');
+  assert.equal(a.run("httpMap('unlock recon')"), '/unlock/recon');
+  assert.equal(a.run("httpMap('unlock logs 80')"), '/unlock/logs?n=80');
 
   // KSU v2 ksu.io() zero-shell token fast path
   const e = make();
@@ -356,7 +432,23 @@ function make(hash = '', store = new Map()) {
   assert(g.nodes.get('#chgModeHint').textContent.includes('端口输入 104.6W'));
   assert(g.nodes.get('#chgCellsMeta').textContent.includes('芯差 22mV'));
 
-  console.log('PASS OP15Charge WebUI token, KSU io fast-path, native <dialog>, color-scheme, 120Hz curve & DOM XSS safety');
+  // Dedicated Unlock tab rendering, Mode A1 apply & restore in demo mode (zero innerHTML)
+  g.run("showTab('unlock');");
+  assert.equal(g.nodes.get('#ulVbatUvBig').textContent, '2900');
+  assert(g.nodes.get('#ulHeroSub').textContent.includes('SUPER_ENDURANCE_MODE_VOTER'));
+  assert.equal(g.nodes.get('#ulVotList').children.length, 4);
+  g.nodes.get('#btnUlApply').listeners.click();
+  await new Promise(r => setImmediate(r));
+  assert.equal(g.nodes.get('#ulVbatUvBig').textContent, '2750');
+  assert.equal(g.nodes.get('#ulHero').dataset.mode, 'a1');
+  g.nodes.get('#btnUlRestore').listeners.click();
+  assert.equal(g.nodes.get('#ulRestoreDialog').open, true);
+  g.nodes.get('#ulRestoreDialog').close('confirm');
+  await new Promise(r => setImmediate(r));
+  assert.equal(g.nodes.get('#ulVbatUvBig').textContent, '2900');
+  assert.equal(g.nodes.get('#ulHero').dataset.mode, 'factory');
+
+  console.log('PASS OP15Charge WebUI token, KSU io fast-path, native <dialog>, color-scheme, 120Hz curve, Unlock tab & DOM XSS safety');
 })().catch(e => { console.error(e); process.exitCode = 1; });
 '''
 
@@ -366,7 +458,11 @@ class WebUiBridgeTests(unittest.TestCase):
         node = os.environ.get('OP15CHG_TEST_NODE') or shutil.which('node') or shutil.which('node.exe')
         if not node:
             self.skipTest('Node.js not found')
-        script = JS_TEST.replace('SOURCE', json.dumps((ROOT / 'module/webroot/app.js').read_text(encoding='utf-8')))
+        script = (
+            JS_TEST
+            .replace('__APP_SRC__', json.dumps((ROOT / 'module/webroot/app.js').read_text(encoding='utf-8')))
+            .replace('__UNLOCK_SRC__', json.dumps((ROOT / 'module/webroot/unlock.js').read_text(encoding='utf-8')))
+        )
         result = subprocess.run([node, '-'], input=script, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         print(result.stdout.strip())

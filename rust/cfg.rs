@@ -10,6 +10,7 @@ enum Kind {
     Bool,
     Int(i64, i64),
     Curve,
+    UnlockMode,
 }
 
 const KEYS: &[(&str, Kind)] = &[
@@ -43,6 +44,11 @@ const KEYS: &[(&str, Kind)] = &[
     ("cvchg_bypass_buck", Kind::Bool),
     ("cvchg_shell_inject", Kind::Bool),
     ("cvchg_shell_val", Kind::Int(350, 450)),
+    ("unlock_enable", Kind::Bool),
+    ("unlock_mode", Kind::UnlockMode),
+    ("unlock_target_mv", Kind::Int(2450, 3300)),
+    ("unlock_no_super_ps", Kind::Bool),
+    ("unlock_real_soc", Kind::Bool),
 ];
 
 fn int_ok(v: &str, lo: i64, hi: i64) -> bool {
@@ -70,6 +76,7 @@ pub fn validate(key: &str, val: &str) -> Result<(), &'static str> {
                 int_ok(val, *lo, *hi)
             }
         }
+        Kind::UnlockMode => matches!(val, "a1" | "a2"),
         Kind::Curve => {
             let mut prev = i64::MIN;
             let mut count = 0usize;
@@ -130,6 +137,13 @@ fn clamp_cfg(c: &mut Cfg) {
     c.cvchg_bypass_buck = if c.cvchg_bypass_buck != 0 { 1 } else { 0 };
     c.cvchg_shell_inject = if c.cvchg_shell_inject != 0 { 1 } else { 0 };
     c.cvchg_shell_val = c.cvchg_shell_val.clamp(350, 450);
+    c.unlock_enable = if c.unlock_enable != 0 { 1 } else { 0 };
+    if c.unlock_mode != "a1" && c.unlock_mode != "a2" {
+        c.unlock_mode = "a1".into();
+    }
+    c.unlock_target_mv = c.unlock_target_mv.clamp(2450, 3300);
+    c.unlock_no_super_ps = if c.unlock_no_super_ps != 0 { 1 } else { 0 };
+    c.unlock_real_soc = if c.unlock_real_soc != 0 { 1 } else { 0 };
 }
 
 pub fn cfg_load() -> bool {
@@ -182,6 +196,11 @@ pub fn cfg_load() -> bool {
                 "cvchg_bypass_buck" => c.cvchg_bypass_buck = b(0),
                 "cvchg_shell_inject" => c.cvchg_shell_inject = b(0),
                 "cvchg_shell_val" => c.cvchg_shell_val = b(360),
+                "unlock_enable" => c.unlock_enable = b(0),
+                "unlock_mode" => c.unlock_mode = v.to_ascii_lowercase(),
+                "unlock_target_mv" => c.unlock_target_mv = b(2750),
+                "unlock_no_super_ps" => c.unlock_no_super_ps = b(0),
+                "unlock_real_soc" => c.unlock_real_soc = b(0),
                 _ => {}
             }
         }

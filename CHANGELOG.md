@@ -1,5 +1,17 @@
 # 变更说明
 
+## v1.1.0 · 2026-12-29
+
+移植 [aapplle/op13-battery-unlock](https://github.com/aapplle/op13-battery-unlock)（`uvctl v13.0.0`）为一加 15 专属版本并完整集成至 `OP15Charge`：
+
+- **一加 15 专属纯用户态电池解容后端（`rust/unlock.rs`）**：
+  - 清理全部一加 13 / 非一加 15 硬编码与高风险 Mode B 写芯片链路；专为一加 15（`PLK110`/`CPH2745`/`CPH2747`/`OP60FFL1`）顶层 6 温区 `ddrc_strategy`（`2750/2900mV` 基准）打造免 `.ko`、零写芯片的 **Mode A1（自定义关机截止电压 `2750–3050mV`）** 与 **Mode A2（4 路电压投票器锁定 0 循环出厂档，去除 DDRC 渐进锁容）**；
+  - 新增一加 15 专属 `SUPER_ENDURANCE_MODE_VOTER`（`2900mV`）解析识别，直观呈现 0 循环阶段关机门槛被抬高 +150mV 的根因；
+  - 接入持久化 `.restore.journal`（`0444` 权限恢复与崩毁回放）、外部 `uvctl`/`uv2800` 冲突 fail-closed 拦截、非一加 15 设备防御性回退/拦截、低电压恢复安全护栏（`< orig_vbat1 + 50mV` 默认拦截）、可选「禁止 1% 超级省电（`oplusdevicepolicy` XML 原子备份还原）」与「真实电量显示（`chip_soc` 多层安全解绑）」。
+- **新增 WebUI 独立「电池解容」页面（`module/webroot/unlock.js`）**：
+  - 升级底部悬浮液态胶囊为 4 栏（实时曲线 / 控充策略 / **电池解容** / 诊断设置），支持 `#unlock` 直达独立页面，新增 `/unlock/{status,save,toggle,restore,recon,logs,clear-logs}` 鉴权 JSON 接口；
+  - 独立呈现解容状态、4 格电芯与 DDRC 遥测、Mode A1/A2 策略与电压滑块/快捷预设、4 路电压投票器实时明细、只读硬件侦察（`recon`）、解容专属日志与低电压二次确认弹层，零 `innerHTML`，不影响原有控充与曲线页面。
+
 ## v1.0.1 · 2026-12-28
 
 修复一加 15（ColorOS 17 / KernelSU）实机反馈的两项守护进程生命周期问题：

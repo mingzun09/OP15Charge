@@ -20,6 +20,7 @@ mod journal;
 mod net;
 mod state;
 mod uevent;
+mod unlock;
 mod util;
 
 use std::fs;
@@ -106,6 +107,7 @@ fn stop_marked() -> bool {
 pub fn restore_all() {
     cvchg::cvchg_restore_all();
     charge::charge_restore();
+    unlock::restore_for_shutdown();
     let left = if cvchg::is_failsafe_guard_active() {
         journal::restore_where(|p| !p.contains("/CHG_DISABLE/"))
     } else {
@@ -200,6 +202,7 @@ fn run_daemon() -> i32 {
     st().rt.cur = if st().c.enable == 0 { "off".into() } else { "active".into() };
 
     let start_now = Instant::now();
+    unlock::sync_on_boot();
     let mut last_plugged = housekeeping(0, start_now);
     cmd::state_write(true);
 
@@ -276,6 +279,7 @@ fn run_daemon() -> i32 {
                         }
                         if fl.cfg && cfg::cfg_load() {
                             cvchg::on_config_changed();
+                            unlock::on_config_changed();
                             if st().c.enable == 0 {
                                 restore_all();
                                 st().rt.cur = "off".into();
@@ -334,6 +338,7 @@ fn run_daemon() -> i32 {
             }
             if cfg::cfg_load() {
                 cvchg::on_config_changed();
+                unlock::on_config_changed();
                 if st().c.enable == 0 {
                     restore_all();
                     st().rt.cur = "off".into();
@@ -712,7 +717,7 @@ fn do_pid_is(args: &[String]) -> i32 {
 fn cli_main() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        println!("usage: op15chg <run|start|stop|restart|status|doctor|charge|chglog|power|set|apply|restore|journal-restore|reset|log|journal|version>");
+        println!("usage: op15chg <run|start|stop|restart|status|doctor|charge|chglog|unlock|power|set|apply|restore|journal-restore|unlock-uninstall|reset|log|journal|version>");
         return 2;
     }
     match argv[1].as_str() {
@@ -756,6 +761,13 @@ fn cli_main() -> i32 {
             println!("restored={}", journal::replay_leftover());
             return 0;
         }
+        "unlock-uninstall" => {
+            init_common();
+            cfg::read_buildprops();
+            unlock::restore_for_shutdown();
+            println!("ok=unlock_restored");
+            return 0;
+        }
         "version" => {
             println!("{} ({})", state::APP_VER, state::APP_VC);
             return 0;
@@ -765,7 +777,7 @@ fn cli_main() -> i32 {
     let line = argv[1..].join(" ");
     if let Some(out) = sock_client(&line) {
         print!("{}", out);
-        return if out.starts_with("err=") { 1 } else { 0 };
+        return if out.starts_with("err=") || out.contains("\"ok\":false") { 1 } else { 0 };
     }
     init_common();
     cfg::read_buildprops();
@@ -776,7 +788,7 @@ fn cli_main() -> i32 {
     }
     let out = cmd::run_cmd(&line);
     print!("{}", out);
-    if out.starts_with("err=") { 1 } else { 0 }
+    if out.starts_with("err=") || out.contains("\"ok\":false") { 1 } else { 0 }
 }
 
 fn main() {
