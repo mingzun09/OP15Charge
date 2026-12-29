@@ -480,7 +480,10 @@ pub fn cmd_read(target: &str) -> String {
         if note == "TIMER_DONE" || note == "PEAK_HOLD" {
             tr += 1;
         }
-        if matches!(note, "FAILSAFE" | "HARD_RED" | "EMERG" | "HIGH_TEMP_RELEASE" | "BUS_DROP") {
+        if matches!(
+            note,
+            "FAILSAFE" | "FAILSAFE_SOFT" | "HARD_RED" | "EMERG" | "HIGH_TEMP_RELEASE" | "BUS_DROP" | "AUX_THERM"
+        ) {
             prot += 1;
         }
         if cv_soc < 0 && note == "CV_ONLY" {

@@ -311,7 +311,9 @@ static unsigned long sym_probe_addr(const char *name)
 	return a;
 }
 
-/* 更新寄存器基址位图：跟踪 mov xRd, x0；遇 bl/blr 清 x0..x18；遇写 xRd/xRt2 清对应位 */
+/* 更新寄存器基址位图：跟踪 mov xRd, x0；遇 bl/blr 清 x0..x18；遇写 xRd/xRt2 清对应位。
+ * 兼容 Clang 19 中段函数尾声：跳过从 sp 恢复 callee-saved (x19..x28) 的 ldp/ldr，
+ * 避免线性扫描越过中段尾声后误清 x19 而漏扫函数尾段的温区滞回指令。 */
 static void cv_update_base_mask(u32 insn, u32 *mask)
 {
 	/* bl / blr：清 caller-saved x0..x18 */
@@ -332,20 +334,29 @@ static void cv_update_base_mask(u32 insn, u32 *mask)
 		}
 		return;
 	}
-	/* ldp 64/32：清 Rt 与 Rt2 */
+	/* ldp 64/32：清 Rt 与 Rt2（跳过从 sp 恢复 callee-saved x19..x28 的中段尾声） */
 	if ((insn & 0x3A400000u) == 0x28400000u) {
+		u32 rn  = (insn >> 5) & 0x1Fu;
 		u32 rt1 = insn & 0x1Fu;
 		u32 rt2 = (insn >> 10) & 0x1Fu;
 
-		if (rt1 < 31)
+		if (rt1 < 31 && !(rn == 31 && rt1 >= 19 && rt1 <= 28))
 			*mask &= ~(1u << rt1);
-		if (rt2 < 31)
+		if (rt2 < 31 && !(rn == 31 && rt2 >= 19 && rt2 <= 28))
 			*mask &= ~(1u << rt2);
 		return;
 	}
-	/* 写入 Rd 的指令：ldr64/32、adrp、add/adds/sub/subs imm、movz/movn/movk、orr-reg */
-	if ((insn & 0xFFC00000u) == 0xF9400000u ||
-	    (insn & 0xFFC00000u) == 0xB9400000u ||
+	/* ldr 64：跳过从 sp 恢复单个 callee-saved x19..x28 的中段尾声 */
+	if ((insn & 0xFFC00000u) == 0xF9400000u) {
+		u32 rn = (insn >> 5) & 0x1Fu;
+		u32 rd = insn & 0x1Fu;
+
+		if (rd < 31 && !(rn == 31 && rd >= 19 && rd <= 28))
+			*mask &= ~(1u << rd);
+		return;
+	}
+	/* 写入 Rd 的指令：ldr32、adrp、add/adds/sub/subs imm、movz/movn/movk、orr-reg */
+	if ((insn & 0xFFC00000u) == 0xB9400000u ||
 	    (insn & 0x9F000000u) == 0x90000000u ||
 	    (insn & 0x1F800000u) == 0x11000000u ||
 	    (insn & 0x1F800000u) == 0x12800000u ||

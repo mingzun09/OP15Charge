@@ -326,6 +326,9 @@ pub struct UnlockRuntime {
     pub cached_spec: Option<DtSpec>,
     pub spec_probed: bool,
     pub real_soc_bound: bool,
+    pub pending_b_retries: u8,
+    pub pending_b_term: i32,
+    pub pending_ps_retries: u8,
     pub active_mode: String,
     pub last_error: String,
     pub last_result: String,
@@ -1297,23 +1300,21 @@ fn apply_super_ps_policy(pst: &mut UnlockPersist) -> Result<(), String> {
 
     let su = find_cmd("su");
     let probe_cmd = format!("service call oplusdevicepolicy 4 s16 {} i32 1", POLICY_KEY);
+    // 绝不在单线程主控充循环中阻塞 4s 睡眠等待；仅做单次快速探测，开机未就绪时交由 unlock::tick() 异步重试
     let mut ready = false;
-    for _ in 0..8 {
-        if let Ok(o) = Command::new(&su).args(["1000", "-c", &probe_cmd]).output() {
-            let txt = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-            if txt.contains("Parcel") && !txt.contains("Exception") {
-                ready = true;
-                break;
-            }
-            if txt.contains("Transaction too large") {
-                return Err("oplusdevicepolicy Transaction too large".into());
-            }
+    if let Ok(o) = Command::new(&su).args(["1000", "-c", &probe_cmd]).output() {
+        let txt = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        if txt.contains("Parcel") && !txt.contains("Exception") {
+            ready = true;
+        } else if txt.contains("Transaction too large") {
+            return Err("oplusdevicepolicy Transaction too large".into());
         }
-        std::thread::sleep(Duration::from_millis(500));
     }
     if !ready {
-        return Err("oplusdevicepolicy 服务未就绪（超时）".into());
+        st().unlock.pending_ps_retries = 10;
+        return Err("oplusdevicepolicy 服务暂未就绪，已登记后台 1s 非阻塞重试".into());
     }
+    st().unlock.pending_ps_retries = 0;
 
     let mut next_orig = pst.policy_orig;
     if !pst.policy_applied {
@@ -1356,7 +1357,9 @@ fn restore_super_ps_policy(pst: &mut UnlockPersist) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        std::thread::sleep(Duration::from_millis(200));
+        if !st().cv.engaged {
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     match pst.policy_orig {
         PolicyOrigState::Existed => {
@@ -1728,6 +1731,9 @@ pub fn apply_current() -> Result<String, String> {
     }
 
     if !dev.supported {
+        st().unlock.pending_b_retries = 0;
+        st().unlock.pending_b_term = 0;
+        st().unlock.pending_ps_retries = 0;
         let _ = clear_all_voltage_votables();
         unload_uvctl_ko();
         pst.active_mode = "blocked".into();
@@ -1764,6 +1770,8 @@ pub fn apply_current() -> Result<String, String> {
 
     match effective_mode {
         UnlockMode::ShutdownOnly => {
+            st().unlock.pending_b_retries = 0;
+            st().unlock.pending_b_term = 0;
             if pst.hw_dirty {
                 try_restore_hardware_term_volt(&dev, &mut pst, false)?;
                 pst.save(&st_path);
@@ -1796,6 +1804,8 @@ pub fn apply_current() -> Result<String, String> {
             append_unlock_log(&pst.last_result);
         }
         UnlockMode::DdrcZero => {
+            st().unlock.pending_b_retries = 0;
+            st().unlock.pending_b_term = 0;
             if pst.hw_dirty {
                 try_restore_hardware_term_volt(&dev, &mut pst, false)?;
                 pst.save(&st_path);
@@ -1828,13 +1838,14 @@ pub fn apply_current() -> Result<String, String> {
             fs::write(kdir.join("uv_target_mv"), format!("{}\n", target_mv))
                 .map_err(|e| format!("写入 uv_target_mv 失败: {}", e))?;
 
-            // 黄金顺序：在 resume=1 激活覆写前（uv_bypass=1 旁路态）先捕获 uv_dev 读取纯净原厂 ADSP 终止电压
+            // 黄金顺序：在 resume=1 激活覆写前（uv_bypass=1 旁路态）先捕获 uv_dev 读取纯净原厂 ADSP 终止电压；
+            // 严禁在单线程 200ms 控充主循环内执行秒级 sleep，未就绪部分交由 unlock::tick() 每 1s 非阻塞补齐。
             if pst.hw_orig_mv < UV_TERM_MV_FLOOR {
                 let mut orig_hw = ko_adsp_read();
                 if orig_hw.is_none() {
                     trigger_ddrc_dev_capture();
-                    if !dry_run() {
-                        std::thread::sleep(Duration::from_millis(300));
+                    if !dry_run() && !st().cv.engaged {
+                        std::thread::sleep(Duration::from_millis(80));
                     }
                     orig_hw = ko_adsp_read();
                 }
@@ -1852,17 +1863,12 @@ pub fn apply_current() -> Result<String, String> {
             let mut cur_hw = ko_adsp_read();
             if cur_hw.is_none() {
                 trigger_ddrc_dev_capture();
-                let tries = if dry_run() { 1 } else { 8 };
-                for _ in 0..tries {
-                    if !dry_run() {
-                        std::thread::sleep(Duration::from_millis(500));
-                    }
+                if !dry_run() && !st().cv.engaged {
+                    std::thread::sleep(Duration::from_millis(80));
                     cur_hw = ko_adsp_read();
-                    if cur_hw.is_some() {
-                        break;
-                    }
                 }
             }
+            let mut need_async_sync = false;
             if let Some(hw) = cur_hw {
                 if pst.hw_orig_mv < UV_TERM_MV_FLOOR {
                     if hw >= dev.fresh_vbat1_mv {
@@ -1894,24 +1900,25 @@ pub fn apply_current() -> Result<String, String> {
                     pst.save(&st_path);
                 }
             } else {
-                append_unlock_log("Mode B: 暂未捕获 uv_dev，已启用 uvctl.ko 4 路 votable 覆写");
+                need_async_sync = true;
+                append_unlock_log("Mode B: uv_dev 暂未就绪，已启用 4 路覆写并登记非阻塞后台同步");
             }
 
-            let mut ov_ready = false;
-            let ov_tries = if dry_run() { 1 } else { 5 };
-            for _ in 0..ov_tries {
-                let _ = fs::write(kdir.join("uv_apply"), "1\n");
-                if read_i32_p(&kdir.join("uv_apply")) == Some(1) {
-                    ov_ready = true;
-                    break;
-                }
-                if !dry_run() {
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-            }
+            let _ = fs::write(kdir.join("uv_apply"), "1\n");
+            let ov_ready = read_i32_p(&kdir.join("uv_apply")) == Some(1);
             if !ov_ready {
-                pst.degraded_reason = "uv_apply_incomplete".into();
-                append_unlock_log("Mode B 告警：uv_apply 未达到预期 4 路投票器覆写数");
+                need_async_sync = true;
+            }
+            if need_async_sync && !dry_run() {
+                st().unlock.pending_b_retries = 12;
+                st().unlock.pending_b_term = term;
+            } else {
+                st().unlock.pending_b_retries = 0;
+                st().unlock.pending_b_term = 0;
+                if !ov_ready {
+                    pst.degraded_reason = "uv_apply_incomplete".into();
+                    append_unlock_log("Mode B 告警：uv_apply 未达到预期 4 路投票器覆写数");
+                }
             }
             pst.active_mode = "b".into();
             pst.last_result = format!(
@@ -1974,6 +1981,9 @@ fn restore_inner(
         }
     }
     let prev_real_soc = real_soc_active();
+    st().unlock.pending_b_retries = 0;
+    st().unlock.pending_b_term = 0;
+    st().unlock.pending_ps_retries = 0;
     unload_uvctl_ko();
     let errs = clear_all_voltage_votables();
     let _ = unbind_real_soc();
@@ -2097,6 +2107,94 @@ pub fn on_config_changed() {
         }
     } else if let Err(e) = apply_current() {
         append_unlock_log(&format!("配置变更应用失败: {}", e));
+    }
+}
+
+/// 非阻塞后台同步（由 main.rs::housekeeping 每 1s 调用一次，绝不阻塞 200ms 控充主循环）
+pub fn tick() {
+    if !st().daemon || dry_run() {
+        return;
+    }
+    if st().c.enable == 0 || st().c.unlock_enable == 0 {
+        st().unlock.pending_b_retries = 0;
+        st().unlock.pending_b_term = 0;
+        st().unlock.pending_ps_retries = 0;
+        return;
+    }
+
+    if st().unlock.pending_b_retries > 0 {
+        st().unlock.pending_b_retries -= 1;
+        let term = st().unlock.pending_b_term;
+        if !uvctl_ko_loaded() || term < UV_TERM_MV_FLOOR {
+            st().unlock.pending_b_retries = 0;
+        } else {
+            let kdir = uvctl_ko_param_dir();
+            let _ = fs::write(kdir.join("uv_apply"), "1\n");
+            let ov_ready = read_i32_p(&kdir.join("uv_apply")) == Some(1);
+            let mut hw_done = false;
+            let st_path = unlock_state_file();
+            let mut pst = UnlockPersist::load(&st_path);
+            if pst.hw_dirty && pst.hw_written_mv == term {
+                hw_done = true;
+            } else {
+                let mut cur_hw = ko_adsp_read();
+                if cur_hw.is_none() {
+                    trigger_ddrc_dev_capture();
+                    cur_hw = ko_adsp_read();
+                }
+                if let Some(hw) = cur_hw {
+                    let dev = resolve_device();
+                    if pst.hw_orig_mv < UV_TERM_MV_FLOOR {
+                        if hw >= dev.fresh_vbat1_mv {
+                            pst.hw_orig_mv = hw;
+                        } else if let Some(dt_orig) = resolve_factory_orig_mv(&dev, &pst) {
+                            pst.hw_orig_mv = dt_orig;
+                        }
+                    }
+                    if hw != term {
+                        if let Ok(rb) = ko_adsp_write(term) {
+                            pst.hw_dirty = true;
+                            pst.hw_written_mv = term;
+                            pst.degraded_reason.clear();
+                            pst.save(&st_path);
+                            sync_runtime_cache(&pst);
+                            append_unlock_log(&format!(
+                                "Mode B 异步同步写入 ADSP QBG: {} -> {} mV (readback={:?})",
+                                hw, term, rb
+                            ));
+                            hw_done = true;
+                        }
+                    } else {
+                        pst.hw_dirty = true;
+                        pst.hw_written_mv = term;
+                        pst.save(&st_path);
+                        sync_runtime_cache(&pst);
+                        hw_done = true;
+                    }
+                }
+            }
+            if hw_done && ov_ready {
+                st().unlock.pending_b_retries = 0;
+                st().unlock.pending_b_term = 0;
+            } else if st().unlock.pending_b_retries == 0 && !ov_ready {
+                pst.degraded_reason = "uv_apply_incomplete".into();
+                pst.save(&st_path);
+                sync_runtime_cache(&pst);
+                append_unlock_log("Mode B 异步同步结束：uv_apply 未达到预期 4 路投票器覆写数");
+            }
+        }
+    }
+
+    if st().unlock.pending_ps_retries > 0 && st().c.unlock_no_super_ps != 0 {
+        st().unlock.pending_ps_retries -= 1;
+        let st_path = unlock_state_file();
+        let mut pst = UnlockPersist::load(&st_path);
+        if !pst.policy_applied && apply_super_ps_policy(&mut pst).is_ok() {
+            pst.last_error.clear();
+            pst.save(&st_path);
+            sync_runtime_cache(&pst);
+            append_unlock_log("异步重试成功：已应用禁止 1% 超级省电策略");
+        }
     }
 }
 

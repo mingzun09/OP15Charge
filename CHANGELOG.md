@@ -1,5 +1,21 @@
 # 变更说明
 
+## v1.3.0 · 2026-12-29
+
+基于一加 15（`PLK110` / ColorOS 17 / GKI 6.12）全链路只读代码与内核二进制审计，分阶段落地闭环修复与平滑双墙控充架构：
+
+- **阶段一 · 闭环阻断与内核稳定性修复**：
+  - **修复 `cvchg.ko` 在 ColorOS 17 上 `warm_hook` 静默失效（P0）**：`kmod/cvchg.c` `cv_update_base_mask()` 跳过从 `sp` 恢复 callee-saved（`x19..x28`）的 Clang 19 中段函数尾声 `ldp/ldr`，恢复对 `oplus_ufcs_set_current_temp_normal_range`（`0xc74`/`0xc24`）、`oplus_ufcs_gauge_update_work`（`0x54c`）、`oplus_pps_set_current_temp_normal_range`（`0x81c`/`0x7c8`）与 `oplus_pps_charge_allow_check`（`0x81c`）的 4/4 精准指纹命中；
+  - **`warm_stat` 运行期自检与自动防撞墙**：`rust/cvchg.rs` 启用 `warm_hook` 前强制校验 `warm_stat`（`u_ok`/`p_ok`），探针未就绪时拒绝假激活并自动将有效温度墙封顶至 `43.2℃`，彻底避免无保护撞击原厂 `44.0℃ / 4130mV` WARM 断崖；
+  - **加固 `uvctl.ko` 内核安全**：全部指令扫描与 kprobe 指针访问切换为 `copy_from_kernel_nofault()`；`uv_override_apply/clear` 与 `adsp_write/read` 改用内核 `mutex` 与 `uv_exiting` 退出屏障，卸载期睡眠等待在途 ADSP Glink IPC 返回，杜绝卸载 UAF（沿用已验证 GKI 6.12 符号，通过 6 道离线门禁）；
+  - **解除解容阻塞 200ms 控充主循环**：`rust/unlock.rs` 移除 Mode B 与 `oplusdevicepolicy` 的 `4–10.5s` 主线程阻塞等待，改为 `unlock::tick()` 1s 非阻塞后台同步；
+  - **补齐曲线保护事件落盘**：`HARD_RED`、`EMERG`、`FAILSAFE_SOFT`、`AUX_THERM` 均写入 `chglogs` CSV 与 `PROTECT_HITS` 统计，WebUI 同步展示中文标签。
+- **阶段二 · 电池电压 × 电池温度双墙平滑控充（消除功率断崖）**：
+  - **在线单芯内阻 $\hat{R}_{\text{int}}$ 前馈 + 信号滤波**：对 `vbat_mv` 引入 3 点中值 + 非对称 EMA（升 `0.50` / 降 `0.25`），在线估计 $\hat{R}_{\text{int}}$（初始 `48mΩ`）与 $\hat{V}_{\text{ocv}}$，以零过冲前馈封顶冷启动与爬坡电流并配合 `90mV→15mV` 连续软着陆斜率（`500→50 mA/s`），根除 70% SOC 冷启动盲冲 `10900mA` 撞过压的锯齿；
+  - **连续线性温压耦合与分级柔和过压制动**：温压衰减由离散 `-15/-30/-45mV` 升级为 `44.0–48.5℃` 连续线性 `1mV/0.1℃`（`0.6℃` 滞回）；`FAILSAFE` 第 1/2 拍改分级柔和回撤（`70% / >=2000mA` → `50% / >=1200mA`），消除一拍砍至 `910mA` 断崖（第 3 拍与 `4575mV` 瞬断硬锁不变）；
+  - **高温平滑承接 + 多点辅助热点护栏 + 线性双芯均衡**：`48.5–50.0℃` 提前线性收束至 `2000mA` 无缝交还原厂；动态发现 `svooc_mos_btb_usr`、`usb_therm`、`board_temp` 温度区并协同双芯压差（`35–70mV`）连续限流；
+  - **附带只读基线采集脚本**：新增 `tools/capture_op15_charge.ps1`，支持一键执行全链路只读时序采集与自动打包。
+
 ## v1.2.1 · 2026-12-29
 
 - **修复开启「真实电量显示（`chip_soc`）」后插线电量与控充策略口径不一致的问题**：

@@ -685,7 +685,7 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(st3["chg_w"], "0")
 
     def test_17_thermal_voltage_coupled_derate_and_hysteresis_recovery(self):
-        """High temperature (>=45/47/48.5C) dynamically tightens CV setpoint & FV_MAX without tripping FAILSAFE or mmi reset, and recovers smoothly with 1.0C hysteresis."""
+        """High temperature (>=44.0C) continuously tightens CV setpoint & FV_MAX (1mV/0.1C, zero 15mV cliffs) and recovers smoothly with 0.6C hysteresis."""
         self.start_daemon()
         self.cli("set", "cvchg_thermal_target", "480")
         self.cli("set", "cvchg_enable", "1")
@@ -696,25 +696,25 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(st0["cvchg_failsafe_mv"], "4550")
         self.assertEqual(self.vot_val("FV_MAX"), "4535")
 
-        # 45.2C steady high power (reproduces real OP15 22:54:43 point): -15mV coupled derate, ZERO mmi=0 pulse!
+        # 45.2C steady high power -> continuous -12mV (4518mV / FV_MAX 4523mV), ZERO mmi=0 pulse!
         self.fake.set_sample(vbat_mv=4396, ibat_ma=-9168, soc=52, temp01=452, online=1, chgtype=15, vbus_mv=8977)
         self.cli("apply")
         st45 = self.kv("status")
-        self.assertEqual(st45["cvchg_tv_derate_mv"], "15")
-        self.assertEqual(st45["cvchg_setpoint_mv"], "4515")
+        self.assertEqual(st45["cvchg_tv_derate_mv"], "12")
+        self.assertEqual(st45["cvchg_setpoint_mv"], "4518")
         self.assertEqual(st45["cvchg_failsafe_mv"], "4550")
-        self.assertEqual(self.vot_val("FV_MAX"), "4520")
+        self.assertEqual(self.vot_val("FV_MAX"), "4523")
         self.assertEqual(read_text(self.fake.sys / "class/oplus_chg/battery/mmi_charging_enable"), "1")
 
-        # 47.2C -> -30mV (4500mV / FV_MAX 4505mV)
+        # 47.2C -> continuous -32mV (4498mV / FV_MAX 4503mV)
         self.fake.set_sample(vbat_mv=4420, ibat_ma=-7200, soc=55, temp01=472, online=1, chgtype=15, vbus_mv=9000)
         self.cli("apply")
         st47 = self.kv("status")
-        self.assertEqual(st47["cvchg_tv_derate_mv"], "30")
-        self.assertEqual(st47["cvchg_setpoint_mv"], "4500")
-        self.assertEqual(self.vot_val("FV_MAX"), "4505")
+        self.assertEqual(st47["cvchg_tv_derate_mv"], "32")
+        self.assertEqual(st47["cvchg_setpoint_mv"], "4498")
+        self.assertEqual(self.vot_val("FV_MAX"), "4503")
 
-        # 48.6C -> -45mV (4485mV / FV_MAX 4490mV)
+        # 48.6C -> capped -45mV (4485mV / FV_MAX 4490mV)
         self.fake.set_sample(vbat_mv=4430, ibat_ma=-5500, soc=57, temp01=486, online=1, chgtype=15, vbus_mv=9000)
         self.cli("apply")
         st48 = self.kv("status")
@@ -723,14 +723,14 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(self.vot_val("FV_MAX"), "4490")
         self.assertEqual(st48["cvchg_failsafe_mv"], "4550")
 
-        # Cool to 44.5C -> hysteresis holds -15mV (4515mV); cool to 44.0C -> restores 0mV (4530mV / FV_MAX 4535mV)
+        # Cool to 44.5C -> 0.6C hysteresis holds -11mV (4519mV); cool to 43.4C -> restores 0mV (4530mV / FV_MAX 4535mV)
         self.fake.set_sample(vbat_mv=4400, ibat_ma=-5000, soc=58, temp01=445, online=1, chgtype=15, vbus_mv=9000)
         self.cli("apply")
         st_hyst = self.kv("status")
-        self.assertEqual(st_hyst["cvchg_tv_derate_mv"], "15")
-        self.assertEqual(st_hyst["cvchg_setpoint_mv"], "4515")
+        self.assertEqual(st_hyst["cvchg_tv_derate_mv"], "11")
+        self.assertEqual(st_hyst["cvchg_setpoint_mv"], "4519")
 
-        self.fake.set_sample(vbat_mv=4400, ibat_ma=-5000, soc=58, temp01=440, online=1, chgtype=15, vbus_mv=9000)
+        self.fake.set_sample(vbat_mv=4400, ibat_ma=-5000, soc=58, temp01=434, online=1, chgtype=15, vbus_mv=9000)
         self.cli("apply")
         st_rec = self.kv("status")
         self.assertEqual(st_rec["cvchg_tv_derate_mv"], "0")
@@ -1279,6 +1279,88 @@ class CvChgTests(unittest.TestCase):
         st_back = self.kv("status")
         self.assertEqual(st_back["soc_src"], "ui_soc")
         self.assertEqual(st_back["battery"], "87")
+
+    def test_28_warm_stat_mismatch_blocks_fake_warm_hook_and_caps_temp_wall(self):
+        """When cvchg.ko warm_stat reports 0 (probe unmatched), daemon must NOT falsely enable warm_hook and auto-caps effective thermal target to <=43.2C."""
+        write_text(self.fake.sys / "module/cvchg/parameters/warm_stat", "0 0 0 0 0 0 0 0 0 0 0\n")
+        self.start_daemon()
+        self.cli("set", "cvchg_thermal_target", "480")
+        self.cli("set", "cvchg_enable", "1")
+        st0 = self.kv("status")
+        self.assertEqual(st0["cvchg_engaged"], "1")
+        self.assertEqual(st0["cvchg_warm_ok"], "00")
+        self.assertEqual(self.kparam("warm_hook"), "0")
+        ceil0 = int(st0["cvchg_ceiling_ma"])
+
+        # At 44.8C (below user 48.0C, but above 43.2C fallback wall + 1.5C!), ceiling MUST actively derate!
+        self.fake.set_sample(vbat_mv=4250, ibat_ma=-6000, soc=55, temp01=448, online=1, chgtype=15, vbus_mv=9200)
+        time.sleep(2.2)
+        st1 = self.kv("status")
+        self.assertLess(int(st1["cvchg_ceiling_ma"]), ceil0, f"expected 43.2C fallback cap to derate at 44.8C: {st1}")
+        log_txt = (self.fake.data / "op15chg.log").read_text(encoding="utf-8")
+        self.assertIn("探针未就绪", log_txt)
+
+    def test_29_high_soc_rint_feedforward_and_soft_failsafe_no_910ma_cliff(self):
+        """Reproduces real OP15 72% SOC engage: R_int feedforward bounds target (~6950mA, never rushes 10900mA), FAILSAFE hit 1 softens to >=2000mA (no 910mA cliff) & logs PROTECT_HITS."""
+        oc = self.fake.sys / "class/oplus_chg/common"
+        write_text(oc / "adapter_power", "120000\n")
+        write_text(oc / "cpa_power", "120000\n")
+        self.fake.set_sample(vbat_mv=4239, ibat_ma=-1436, soc=72, temp01=310, online=1, chgtype=15, vbus_mv=9100)
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        time.sleep(1.3)
+        st0 = self.kv("status")
+        self.assertEqual(st0["cvchg_engaged"], "1")
+        # Must be bounded by R_int feedforward (~6979mA), NOT blindly rocketed to 10900mA!
+        self.assertLessEqual(int(st0["cvchg_target_ma"]), 7200, f"R_int feedforward must prevent 10900mA blind rush at 72% SOC: {st0}")
+
+        # Simulate soft over-voltage hit 1 (4555mV >= failsafe=4550, < instant_fs=4575) -> tiered 70% soft drop (>=2000mA, NOT 910mA cliff!)
+        self.fake.set_sample(vbat_mv=4555, ibat_ma=-6400, soc=73, temp01=320, online=1, chgtype=15, vbus_mv=9150)
+        self.cli("apply")
+        time.sleep(0.2)
+        st_fs1 = self.kv("status")
+        self.assertNotEqual(st_fs1["cvchg_phase"], "failsafe")
+        self.assertGreaterEqual(int(st_fs1["cvchg_target_ma"]), 2000, f"hit 1 must NOT cliff-drop to 910mA: {st_fs1}")
+        self.assertLess(int(st_fs1["cvchg_target_ma"]), 5000)
+
+        # Verify chglog captured FAILSAFE_SOFT and counts PROTECT_HITS >= 1
+        time.sleep(0.4)
+        rd = self.cli("chglog", "read", "latest")
+        self.assertIn("FAILSAFE_SOFT", rd)
+        kv_rd = dict(l.split("=", 1) for l in rd.split("---BEGIN---")[0].splitlines() if "=" in l)
+        self.assertGreaterEqual(int(kv_rd["PROTECT_HITS"]), 1)
+
+    def test_30_aux_thermal_btb_usb_board_guard_smoothly_caps_current(self):
+        """Hot BTB/USB/board thermal zones smoothly lower ceiling even while battery temp stays cool, and restore cleanly on cooling."""
+        oc = self.fake.sys / "class/oplus_chg/common"
+        write_text(oc / "adapter_power", "120000\n")
+        write_text(oc / "cpa_power", "120000\n")
+        btb = self.fake.sys / "class/thermal/thermal_zone84"
+        usb = self.fake.sys / "class/thermal/thermal_zone92"
+        write_text(btb / "type", "svooc_mos_btb_usr\n")
+        write_text(btb / "temp", "36000\n")
+        write_text(usb / "type", "usb_therm\n")
+        write_text(usb / "temp", "36000\n")
+        self.fake.set_sample(vbat_mv=4020, ibat_ma=-6000, soc=35, temp01=350, online=1, chgtype=15, vbus_mv=9200)
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        st0 = self.kv("status")
+        self.assertEqual(int(st0["cvchg_aux_cap_ma"]), 10900)
+
+        # Heat BTB MOS to 62.0C (between 58C..64C -> ~56% cap) while battery stays cool at 35.0C
+        write_text(btb / "temp", "62000\n")
+        time.sleep(1.3)
+        self.cli("apply")
+        st_hot = self.kv("status")
+        self.assertLess(int(st_hot["cvchg_aux_cap_ma"]), 7000, f"hot BTB must reduce aux_cap_ma: {st_hot}")
+        self.assertLessEqual(int(st_hot["cvchg_ceiling_ma"]), int(st_hot["cvchg_aux_cap_ma"]))
+
+        # Cool BTB back to 42.0C -> aux_cap_ma restores to full 10900mA
+        write_text(btb / "temp", "42000\n")
+        time.sleep(1.3)
+        self.cli("apply")
+        st_cool = self.kv("status")
+        self.assertEqual(int(st_cool["cvchg_aux_cap_ma"]), 10900)
 
 
 if __name__ == "__main__":

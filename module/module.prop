@@ -1,7 +1,7 @@
 id=op15_charge
 name=一加15充电 · OP15Charge
-version=v1.2.1
-versionCode=10201
+version=v1.3.0
+versionCode=10300
 author=OP15Charge
 description=面向一加 15（SM8850 / ColorOS 17）的独立多协议 120W 恒压控充、速度型 PI 温控闭环、120Hz 充电曲线记录与全模式电池解容（Mode A1/A2 纯用户态 + 独立按需 uvctl.ko Mode B 深度校准）模块。零第三方 Rust 静态守护进程、双 6 门禁可逆内核模块（cvchg.ko + uvctl.ko）、Fail-Closed 持久化还原日志与 ColorOS 17 四页 WebUI（独立端口 7892，不触碰 CPU 调度与系统分区）。
 updateJson=https://raw.githubusercontent.com/mingzun09/OP15Charge/main/update.json

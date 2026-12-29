@@ -112,6 +112,8 @@ fn volatile(line: &str) -> bool {
         "cvchg_target_ma=",
         "cvchg_ceiling_ma=",
         "cvchg_th_pred=",
+        "cvchg_r_int_mohm=",
+        "cvchg_aux_cap_ma=",
         "cvchg_vbat_diff_mv=",
         "cvchg_peak_active=",
         "chglog_rows=",

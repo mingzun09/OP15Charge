@@ -839,8 +839,11 @@ const CHG_SERIES_META = [
 ];
 const NOTE_EVENT_MAP = {
   BUS_DROP: '掉 5V 释放',
-  HARD_RED: '硬红线降流',
+  HARD_RED: '硬红线柔降',
+  EMERG: '过压平滑制动',
+  FAILSAFE_SOFT: '过压分级柔降',
   FAILSAFE: '过压锁存保护',
+  AUX_THERM: '热点护栏限流',
   CV_ONLY: '进入恒压段',
   HIGH_TEMP_RELEASE: '高温交还原厂',
   TIMER_DONE: '重协商完成',

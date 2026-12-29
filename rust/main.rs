@@ -385,6 +385,7 @@ fn housekeeping(tick: u64, now: Instant) -> bool {
     if cvchg::next_wake(now).map(|t| now >= t).unwrap_or(true) {
         cvchg::cvchg_tick(now);
     }
+    unlock::tick();
     let ps = charge::read_power_state();
     st().rt.last_batt = ps.soc;
     st().rt.last_temp = ps.temp01 / 10;

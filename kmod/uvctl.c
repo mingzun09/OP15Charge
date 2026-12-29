@@ -20,11 +20,12 @@
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/kprobes.h>
+#include <linux/mutex.h>
 #include <linux/types.h>
 #include <linux/kernel.h>
 #include <linux/sched.h>
-#include <linux/processor.h>
 #include <linux/atomic.h>
+#include <linux/uaccess.h>
 
 #ifndef CONFIG_ARM64
 #error "uvctl requires arm64"
@@ -39,11 +40,27 @@
 #define KADDR_MAX ((unsigned long)-4095UL)
 
 /* 兼容 ARM64 MTE / CONFIG_KASAN_HW_TAGS（按 TTBR1 bit 55 符号扩展去顶字节 tag） */
-static inline bool kaddr_valid(unsigned long p)
+static inline bool kaddr_range_ok(unsigned long p, size_t n)
 {
 	unsigned long u = (unsigned long)((s64)(p << 8) >> 8);
 
-	return u >= KADDR_MIN && u < KADDR_MAX;
+	if (!n || u < KADDR_MIN || u >= KADDR_MAX)
+		return false;
+	if (u + n < u || u + n > KADDR_MAX)
+		return false;
+	return true;
+}
+
+static inline bool kaddr_valid(unsigned long p)
+{
+	return kaddr_range_ok(p, 1);
+}
+
+static inline bool uv_rd_safe(void *dst, const void *src, size_t n)
+{
+	if (!kaddr_range_ok((unsigned long)src, n))
+		return false;
+	return copy_from_kernel_nofault(dst, src, n) == 0;
 }
 
 static inline bool uv_is_func_prologue(u32 w)
@@ -65,9 +82,12 @@ static int uv_term_mv   = 2600;
 static int uv_bypass    = 1;
 static bool uv_initialized;
 
-static atomic_t uv_override_busy = ATOMIC_INIT(0);
+static atomic_t uv_exiting = ATOMIC_INIT(0);
 static atomic_t uv_adsp_write_busy = ATOMIC_INIT(0);
 static atomic_t uv_adsp_read_busy = ATOMIC_INIT(0);
+static DEFINE_MUTEX(uv_override_mutex);
+static DEFINE_MUTEX(uv_adsp_write_mutex);
+static DEFINE_MUTEX(uv_adsp_read_mutex);
 
 static void uv_override_apply(void);
 static void uv_override_clear(void);
@@ -79,23 +99,9 @@ static inline bool uv_busy_trylock(atomic_t *flag)
 	return atomic_cmpxchg(flag, 0, 1) == 0;
 }
 
-static inline void uv_busy_lock(atomic_t *flag)
-{
-	while (!uv_busy_trylock(flag))
-		cpu_relax();
-}
-
 static inline void uv_busy_unlock(atomic_t *flag)
 {
 	atomic_set_release(flag, 0);
-}
-
-static inline void uv_wait_idle(atomic_t *flag)
-{
-	unsigned int spins = 0;
-
-	while (atomic_read_acquire(flag) != 0 && spins++ < 1000000u)
-		cpu_relax();
 }
 
 /*
@@ -248,9 +254,13 @@ static void *uv_resolve_sym(const char *mod_sym, const char *plain_sym)
 	return addr;
 }
 
-static inline u32 uv_rd_insn(void *base, unsigned int idx)
+static inline bool uv_rd_insn_safe(void *base, unsigned int idx, u32 *out)
 {
-	return READ_ONCE(*((const u32 *)base + idx));
+	unsigned long addr = (unsigned long)base + (unsigned long)idx * 4UL;
+
+	if (addr & 3UL)
+		return false;
+	return uv_rd_safe(out, (const void *)addr, sizeof(*out));
 }
 
 /*
@@ -261,15 +271,17 @@ static int uv_scan_comm_get(void *fn)
 {
 	unsigned int i;
 
-	if (!kaddr_valid((unsigned long)fn))
+	if (!kaddr_range_ok((unsigned long)fn, 4))
 		return -ENOENT;
 	for (i = 0; i < 23; i++) {
-		u32 w0 = uv_rd_insn(fn, i);
-		u32 w1;
+		u32 w0 = 0, w1 = 0;
 
+		if (!uv_rd_insn_safe(fn, i, &w0))
+			return -EFAULT;
 		if (i >= 2 && (uv_is_func_prologue(w0) || uv_is_ret_insn(w0)))
 			break;
-		w1 = uv_rd_insn(fn, i + 1);
+		if (!uv_rd_insn_safe(fn, i + 1, &w1))
+			return -EFAULT;
 		if (uv_is_func_prologue(w1))
 			break;
 
@@ -300,11 +312,13 @@ static int uv_scan_vbat_show(void *fn)
 	int found = -1;
 	bool x2_is_ptr = false;
 
-	if (!kaddr_valid((unsigned long)fn))
+	if (!kaddr_range_ok((unsigned long)fn, 4))
 		return -ENOENT;
 	for (i = 0; i < 16; i++) {
-		u32 w = uv_rd_insn(fn, i);
+		u32 w = 0;
 
+		if (!uv_rd_insn_safe(fn, i, &w))
+			return -EFAULT;
 		if (i >= 2 && (uv_is_func_prologue(w) || uv_is_ret_insn(w)))
 			break;
 		if (found < 0 && (w & 0x9F00001Fu) == 0x90000002u)
@@ -332,12 +346,15 @@ static int uv_scan_vg_get(void *fn)
 	int ptr_reg = -1;
 	int ptr_idx = -1;
 	int blr_idx = -1;
+	u32 next_w = 0;
 
-	if (!kaddr_valid((unsigned long)fn))
+	if (!kaddr_range_ok((unsigned long)fn, 4))
 		return -ENOENT;
 	for (i = 0; i < 95; i++) {
-		u32 w = uv_rd_insn(fn, i);
+		u32 w = 0;
 
+		if (!uv_rd_insn_safe(fn, i, &w))
+			return -EFAULT;
 		if (i >= 2 && uv_is_func_prologue(w))
 			break;
 		if (i < 24 && ptr_reg < 0 && (w & 0xFFFFFFE0u) == 0xAA0103E0u) {
@@ -356,7 +373,8 @@ static int uv_scan_vg_get(void *fn)
 	}
 	if (ptr_reg < 0 || blr_idx < 0 || ptr_idx >= blr_idx || blr_idx >= 94)
 		return -EINVAL;
-	if (uv_is_func_prologue(uv_rd_insn(fn, (unsigned int)(blr_idx + 1))))
+	if (!uv_rd_insn_safe(fn, (unsigned int)(blr_idx + 1), &next_w) ||
+	    uv_is_func_prologue(next_w))
 		return -EINVAL;
 	cur_vg_get_ptr_reg = ptr_reg;
 	cur_vg_get_off = (unsigned int)(blr_idx + 1) * 4;
@@ -372,11 +390,13 @@ static int uv_scan_vg_set(void *fn)
 {
 	unsigned int i;
 
-	if (!kaddr_valid((unsigned long)fn))
+	if (!kaddr_range_ok((unsigned long)fn, 4))
 		return -ENOENT;
 	for (i = 0; i < 32; i++) {
-		u32 w = uv_rd_insn(fn, i);
+		u32 w = 0;
 
+		if (!uv_rd_insn_safe(fn, i, &w))
+			return -EFAULT;
 		if (i >= 2 && (uv_is_func_prologue(w) || uv_is_ret_insn(w)))
 			break;
 		if ((w & 0xFFFFFFE0u) == 0x2A0103E0u) {
@@ -437,9 +457,9 @@ static void uv_override_apply(void)
 	void *find_fn, *ov_fn;
 	bool has_target_term = false;
 
-	uv_busy_lock(&uv_override_busy);
-	if (!READ_ONCE(uv_initialized) || READ_ONCE(uv_bypass)) {
-		uv_busy_unlock(&uv_override_busy);
+	mutex_lock(&uv_override_mutex);
+	if (!READ_ONCE(uv_initialized) || READ_ONCE(uv_bypass) || atomic_read(&uv_exiting)) {
+		mutex_unlock(&uv_override_mutex);
 		return;
 	}
 
@@ -457,7 +477,7 @@ static void uv_override_apply(void)
 	if (!kaddr_valid((unsigned long)find_fn) || !kaddr_valid((unsigned long)ov_fn)) {
 		WRITE_ONCE(uv_override_ok, 0);
 		pr_warn_once("uvctl: find_votable/vote_override unavailable\n");
-		uv_busy_unlock(&uv_override_busy);
+		mutex_unlock(&uv_override_mutex);
 		return;
 	}
 
@@ -491,7 +511,7 @@ static void uv_override_apply(void)
 		uv_override_last_mv = target;
 		uv_override_last_term = term;
 	}
-	uv_busy_unlock(&uv_override_busy);
+	mutex_unlock(&uv_override_mutex);
 }
 
 static int uv_apply_set(const char *val, const struct kernel_param *kp)
@@ -524,7 +544,7 @@ static void uv_override_clear(void)
 	int i;
 	void *find_fn, *ov_fn;
 
-	uv_busy_lock(&uv_override_busy);
+	mutex_lock(&uv_override_mutex);
 	find_fn = READ_ONCE(uv_find_votable_fn);
 	ov_fn = READ_ONCE(uv_vote_override_fn);
 	WRITE_ONCE(uv_override_ok, 0);
@@ -538,7 +558,7 @@ static void uv_override_clear(void)
 	}
 	uv_override_last_mv = 0;
 	uv_override_last_term = 0;
-	uv_busy_unlock(&uv_override_busy);
+	mutex_unlock(&uv_override_mutex);
 }
 
 /* 虚拟电量计终止电压直读/直写跳板（绕过 kCFI 严格签名校验） */
@@ -645,6 +665,8 @@ static int uv_adsp_write_set(const char *val, const struct kernel_param *kp)
 	int v, rc;
 	void *dev, *set_addr;
 
+	if (atomic_read(&uv_exiting))
+		return -ENODEV;
 	if (!READ_ONCE(uv_initialized))
 		return -EAGAIN;
 	if (kstrtoint(val, 10, &v))
@@ -660,7 +682,9 @@ static int uv_adsp_write_set(const char *val, const struct kernel_param *kp)
 		return -EAGAIN;
 	if (!uv_busy_trylock(&uv_adsp_write_busy))
 		return -EBUSY;
-	if (!READ_ONCE(uv_initialized)) {
+	mutex_lock(&uv_adsp_write_mutex);
+	if (!READ_ONCE(uv_initialized) || atomic_read(&uv_exiting)) {
+		mutex_unlock(&uv_adsp_write_mutex);
 		uv_busy_unlock(&uv_adsp_write_busy);
 		return -ENODEV;
 	}
@@ -671,6 +695,7 @@ static int uv_adsp_write_set(const char *val, const struct kernel_param *kp)
 	else
 		rc = uv_call_setter_val(dev, v, set_addr);
 	WRITE_ONCE(uv_self_write_task, NULL);
+	mutex_unlock(&uv_adsp_write_mutex);
 	uv_busy_unlock(&uv_adsp_write_busy);
 
 	if (rc < 0) {
@@ -704,6 +729,10 @@ static int uv_adsp_read_set(const char *val, const struct kernel_param *kp)
 	int out = 0, rc;
 	void *dev, *get_addr;
 
+	if (atomic_read(&uv_exiting)) {
+		WRITE_ONCE(uv_adsp_raw, 0);
+		return -ENODEV;
+	}
 	if (!READ_ONCE(uv_initialized)) {
 		WRITE_ONCE(uv_adsp_raw, 0);
 		return -EAGAIN;
@@ -717,7 +746,9 @@ static int uv_adsp_read_set(const char *val, const struct kernel_param *kp)
 	}
 	if (!uv_busy_trylock(&uv_adsp_read_busy))
 		return -EBUSY;
-	if (!READ_ONCE(uv_initialized)) {
+	mutex_lock(&uv_adsp_read_mutex);
+	if (!READ_ONCE(uv_initialized) || atomic_read(&uv_exiting)) {
+		mutex_unlock(&uv_adsp_read_mutex);
 		uv_busy_unlock(&uv_adsp_read_busy);
 		return -ENODEV;
 	}
@@ -725,6 +756,7 @@ static int uv_adsp_read_set(const char *val, const struct kernel_param *kp)
 	WRITE_ONCE(uv_self_read_task, current);
 	rc = uv_call_getter(dev, &out, get_addr);
 	WRITE_ONCE(uv_self_read_task, NULL);
+	mutex_unlock(&uv_adsp_read_mutex);
 	uv_busy_unlock(&uv_adsp_read_busy);
 
 	if (rc < 0) {
@@ -783,8 +815,9 @@ static int uv_term_get_pre(struct kprobe *p, struct pt_regs *regs)
 	if (!READ_ONCE(uv_bypass) && READ_ONCE(uv_self_read_task) != current) {
 		if ((int)regs->regs[0] >= 0) {
 			unsigned long ptr = (unsigned long)regs->regs[cur_vg_get_ptr_reg];
+			int probe = 0;
 
-			if (kaddr_valid(ptr) && !(ptr & 3))
+			if (!(ptr & 3) && uv_rd_safe(&probe, (const void *)ptr, sizeof(probe)))
 				WRITE_ONCE(*(int *)ptr, READ_ONCE(uv_term_mv));
 		}
 	}
@@ -803,8 +836,9 @@ static int uv_term_set_pre(struct kprobe *p, struct pt_regs *regs)
 
 		if (cur_set_ptr) {
 			unsigned long ptr = (unsigned long)regs->regs[1];
+			int probe = 0;
 
-			if (kaddr_valid(ptr) && !(ptr & 3))
+			if (!(ptr & 3) && uv_rd_safe(&probe, (const void *)ptr, sizeof(probe)))
 				WRITE_ONCE(*(int *)ptr, term);
 		} else {
 			regs->regs[1] = (unsigned long)(unsigned int)term;
@@ -970,12 +1004,17 @@ err_fail:
 
 static void __exit uvctl_exit(void)
 {
+	atomic_set(&uv_exiting, 1);
 	WRITE_ONCE(uv_initialized, false);
 	WRITE_ONCE(uv_bypass, 1);
 
-	uv_wait_idle(&uv_override_busy);
-	uv_wait_idle(&uv_adsp_write_busy);
-	uv_wait_idle(&uv_adsp_read_busy);
+	/* 睡眠等待全部在途 ADSP Glink IPC 与 votable 覆写完整返回，杜绝模块代码页卸载 UAF */
+	mutex_lock(&uv_adsp_write_mutex);
+	mutex_unlock(&uv_adsp_write_mutex);
+	mutex_lock(&uv_adsp_read_mutex);
+	mutex_unlock(&uv_adsp_read_mutex);
+	mutex_lock(&uv_override_mutex);
+	mutex_unlock(&uv_override_mutex);
 
 	uv_unregister_all();
 	uv_override_clear();

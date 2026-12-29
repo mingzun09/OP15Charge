@@ -60,7 +60,13 @@ const TIMER_RESET_MAX: i32 = 8;
 const TIMER_RESET_PULSE_MS: u64 = 2000;
 const TIMER_RESET_VBAT_MARGIN: i64 = 50;
 const PEAK_BOOST_MAX: i32 = 3;
+const CELL_DIFF_START_MV: i64 = 35;
 const CELL_DIFF_SAFE_MV: i64 = 60;
+const CELL_DIFF_MAX_MV: i64 = 70;
+const R_INT_INIT_MOHM: i64 = 48;
+const R_INT_MIN_MOHM: i64 = 20;
+const R_INT_MAX_MOHM: i64 = 80;
+const WARM_FALLBACK_TEMP_WALL: i64 = 432;
 
 // ------------------------------------------------------------ 运行期状态 ----
 #[derive(Clone, Debug, Default)]
@@ -144,9 +150,33 @@ pub struct CvChgState {
     pub thermal_last_ms: u64,
     pub thermal_drop_ms: u64,
 
-    // 温压耦合动态恒压衰减（0 / 15 / 30 / 45 mV，带 1.0℃ 滞回防抖）
+    // 温压耦合动态恒压衰减（连续线性 0..45mV，带 0.6℃ 降温滞回，零 15mV 阶跃）
     pub tv_derate_mv: i64,
+    pub tv_logged_bucket: i64,
     pub last_fv_mv: i64,
+
+    // 信号滤波与在线单芯直流内阻 R_int 估计（消除高 SOC 冷启动盲爬过冲）
+    pub v_win: [i64; 3],
+    pub v_win_len: u8,
+    pub v_filt_10: i64, // 0.1mV 精度
+    pub t_filt_10: i64, // 0.01℃ 精度
+    pub r_int_mohm: i64,
+    pub r_last_vbat: i64,
+    pub r_last_ibat: i64,
+
+    // 多点辅助热点护栏（svooc_mos_btb_usr / usb_therm / board_temp）
+    pub aux_tz_probed: bool,
+    pub btb_tz: String,
+    pub usb_tz: String,
+    pub board_tz: String,
+    pub aux_last_ms: u64,
+    pub aux_cap_ma: i64,
+    pub aux_btb_01c: i64,
+    pub aux_usb_01c: i64,
+    pub aux_board_01c: i64,
+
+    // 保护事件去重与斜率基准时间戳
+    pub last_prot_evt_ms: u64,
 
     // 电压 PID & 恒压锁存
     pub pid_integral: i64,
@@ -231,6 +261,10 @@ pub struct CvChgState {
     pub warm_hook_on: bool,
     pub pdo_hook_on: bool,
     pub ladder_dead: bool,
+    pub warm_health_probed: bool,
+    pub warm_ufcs_ok: bool,
+    pub warm_pps_ok: bool,
+    pub warm_warn_logged: bool,
     pub ladder_mv_last: i64,
     pub shell_inject_on: bool,
     pub shell_inject_val_last: i64,
@@ -741,6 +775,7 @@ fn sync_kmod_lifecycle() {
         if st().cv.health_check_ms == 0 {
             st().cv.health_check_ms = now_ms();
             check_ladder_health();
+            check_warm_health();
         }
         return;
     }
@@ -771,6 +806,7 @@ fn sync_kmod_lifecycle() {
         ensure_ctl_fd();
         st().cv.health_check_ms = now;
         check_ladder_health();
+        check_warm_health();
         let kdir = kmod_param_dir();
         let puc = rdline(&format!("{}/puc_stat", kdir)).unwrap_or_default();
         let full = rdline(&format!("{}/full_stat", kdir)).unwrap_or_default();
@@ -982,20 +1018,18 @@ fn compute_cap(s: &Sample) -> Option<i64> {
     (cap > 0).then_some(cap)
 }
 
-/// 温压耦合动态恒压衰减（单位 mV，带 1.0℃ 降温滞回）：
-/// 当温度 >=45.0℃ 时同步收紧有效恒压点与 FV_MAX（-15/-30/-45mV），保护高温高压硅碳电芯；
-/// 温度回落 >=1.0℃ 后平滑恢复，确保充电功率始终严格遵循「温度 × 电压」双安全包络。
+/// 连续线性温压耦合恒压衰减（单位 mV，带 0.6℃ 滞回防抖，消除旧版 -15/-30/-45mV 离散阶跃撞 EMERG/HARD_RED）：
+///   升温轨迹：44.0℃ -> 0mV，每升 0.1℃ 连续收紧 1mV，48.5℃ 及以上达 45mV；
+///   降温轨迹：带 0.6℃ 滞回（43.4℃ 以下完全归 0），沿相同 1mV/0.1℃ 连续回升。
 fn calc_tv_derate(cur: i64, temp01: i64) -> i64 {
-    if temp01 >= 485 {
-        45
-    } else if temp01 >= 470 {
-        if cur >= 45 && temp01 > 475 { 45 } else { 30 }
-    } else if temp01 >= 450 {
-        if cur >= 30 && temp01 > 460 { 30 } else { 15 }
-    } else if cur >= 15 && temp01 > 440 {
-        15
+    let hi = (temp01 - 440).clamp(0, 45);
+    let lo = (temp01 - 434).clamp(0, 45);
+    if cur < hi {
+        hi
+    } else if cur > lo {
+        lo
     } else {
-        0
+        cur
     }
 }
 
@@ -1004,13 +1038,231 @@ fn update_tv_derate(temp01: i64) -> i64 {
     let next = calc_tv_derate(cur, temp01);
     if next != cur {
         st().cv.tv_derate_mv = next;
-        logmsg(&format!(
-            "cvchg: 温压耦合恒压调节 temp={:.1}℃ -> 恒压衰减 -{}mV",
-            temp01 as f64 / 10.0,
-            next
-        ));
+        let bucket = (next + 2) / 5;
+        if bucket != st().cv.tv_logged_bucket || next == 0 {
+            st().cv.tv_logged_bucket = bucket;
+            logmsg(&format!(
+                "cvchg: 连续温压耦合调节 temp={:.1}℃ -> 恒压衰减 -{}mV",
+                temp01 as f64 / 10.0,
+                next
+            ));
+        }
     }
     next
+}
+
+// ------------------------------------------------ 信号滤波 / 在线 R_int / 辅助热点 / 均衡护栏 ----
+fn median3(a: i64, b: i64, c: i64) -> i64 {
+    if (a <= b && b <= c) || (c <= b && b <= a) {
+        b
+    } else if (b <= a && a <= c) || (c <= a && a <= b) {
+        a
+    } else {
+        c
+    }
+}
+
+fn current_r_int_mohm() -> i64 {
+    let r = st().cv.r_int_mohm;
+    if r <= 0 { R_INT_INIT_MOHM } else { r.clamp(R_INT_MIN_MOHM, R_INT_MAX_MOHM) }
+}
+
+fn update_signal_filters_and_rint(s: &Sample) {
+    let cv = &mut st().cv;
+    if s.vbat_mv > 2000 {
+        let idx = (cv.v_win_len as usize).min(2);
+        if cv.v_win_len < 3 {
+            cv.v_win[idx] = s.vbat_mv;
+            cv.v_win_len += 1;
+        } else {
+            cv.v_win[0] = cv.v_win[1];
+            cv.v_win[1] = cv.v_win[2];
+            cv.v_win[2] = s.vbat_mv;
+        }
+        let v_med = if cv.v_win_len >= 3 {
+            median3(cv.v_win[0], cv.v_win[1], cv.v_win[2])
+        } else {
+            s.vbat_mv
+        };
+        let v10 = v_med * 10;
+        if cv.v_filt_10 <= 0 {
+            cv.v_filt_10 = v10;
+        } else if v10 > cv.v_filt_10 {
+            // 电压上升快速跟踪（alpha=0.50），下降平滑抗回弹震荡（alpha=0.25）
+            cv.v_filt_10 = (cv.v_filt_10 + v10) / 2;
+        } else {
+            cv.v_filt_10 = (cv.v_filt_10 * 75 + v10 * 25) / 100;
+        }
+    }
+    let t10 = s.temp01 * 10;
+    if cv.t_filt_10 == 0 {
+        cv.t_filt_10 = t10;
+    } else {
+        cv.t_filt_10 = (cv.t_filt_10 * 75 + t10 * 25) / 100;
+    }
+
+    if cv.r_int_mohm <= 0 {
+        cv.r_int_mohm = R_INT_INIT_MOHM;
+    }
+    if cv.gauge_fresh && !s.discharging && s.ibat_ma >= 300 && s.vbat_mv > 2500 {
+        if cv.r_last_vbat > 0 && (s.ibat_ma - cv.r_last_ibat).abs() >= 600 {
+            let dv = s.vbat_mv - cv.r_last_vbat;
+            let di = s.ibat_ma - cv.r_last_ibat;
+            if dv * di > 0 {
+                let r_obs = (dv.abs() * 1000 / di.abs()).clamp(R_INT_MIN_MOHM, R_INT_MAX_MOHM);
+                cv.r_int_mohm = ((cv.r_int_mohm * 75 + r_obs * 25) / 100).clamp(R_INT_MIN_MOHM, R_INT_MAX_MOHM);
+            }
+            cv.r_last_vbat = s.vbat_mv;
+            cv.r_last_ibat = s.ibat_ma;
+        } else if cv.r_last_vbat == 0 {
+            cv.r_last_vbat = s.vbat_mv;
+            cv.r_last_ibat = s.ibat_ma;
+        }
+    }
+}
+
+fn filtered_vbat_mv(raw_vbat: i64) -> i64 {
+    if st().cv.v_filt_10 > 0 {
+        (st().cv.v_filt_10 + 5) / 10
+    } else {
+        raw_vbat
+    }
+}
+
+/// 在线单芯内阻前馈电流上限：由 V_ocv = V_cell - I * R_int 预测零过冲安全电流，
+/// 彻底消除 70% SOC 下冷启动盲爬至 10900mA 撞 4561mV FAILSAFE 断崖的根因；
+/// `headroom_mv` 在冷启动/深度 CC 段取 20mV 防惯性过冲，近恒压精细恢复段取 5mV 充分释放电压裕量。
+fn calc_rint_feedforward_cap(
+    vbat_mv: i64,
+    ibat_ma: i64,
+    setpoint_mv: i64,
+    r_int_mohm: i64,
+    cap: i64,
+    headroom_mv: i64,
+) -> i64 {
+    if cap <= 0 {
+        return 0;
+    }
+    let r = r_int_mohm.clamp(R_INT_MIN_MOHM, R_INT_MAX_MOHM);
+    let v_ocv = vbat_mv - ibat_ma.max(0) * r / 1000;
+    let margin_safe = (setpoint_mv - headroom_mv.clamp(0, 40)) - v_ocv;
+    if margin_safe <= 0 {
+        return 300i64.min(cap);
+    }
+    (margin_safe * 1000 / r).clamp(500i64.min(cap), cap)
+}
+
+/// 双芯压差连续线性均衡护栏（35mV 以下 100%，35..70mV 线性收束，>=70mV 封顶 2000mA）
+fn calc_cell_balance_cap(vbat_diff_mv: i64, cap: i64) -> i64 {
+    if cap <= 0 || vbat_diff_mv <= CELL_DIFF_START_MV {
+        return cap.max(0);
+    }
+    let floor_c = 2000i64.min(cap);
+    if vbat_diff_mv >= CELL_DIFF_MAX_MV {
+        return floor_c;
+    }
+    let span = (CELL_DIFF_MAX_MV - CELL_DIFF_START_MV).max(1);
+    let over = vbat_diff_mv - CELL_DIFF_START_MV;
+    (cap - (cap - floor_c) * over / span).clamp(floor_c, cap)
+}
+
+fn calc_aux_zone_cap(temp01: i64, start01: i64, full01: i64, min_pct: i64, cap: i64) -> i64 {
+    if cap <= 0 || temp01 <= 0 || temp01 <= start01 {
+        return cap.max(0);
+    }
+    let lo = (cap * min_pct / 100).max(500).min(cap);
+    if temp01 >= full01 {
+        return lo;
+    }
+    let span = (full01 - start01).max(1);
+    let over = temp01 - start01;
+    (cap - (cap - lo) * over / span).clamp(lo, cap)
+}
+
+fn probe_aux_thermal_zones() {
+    if st().cv.aux_tz_probed {
+        return;
+    }
+    st().cv.aux_tz_probed = true;
+    let troot = format!("{}/class/thermal", st().p.sys);
+    let Ok(rd) = fs::read_dir(&troot) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with("thermal_zone") {
+            continue;
+        }
+        let tz = format!("{}/{}", troot, name);
+        let Some(tp) = rdline(&format!("{}/type", tz)) else { continue };
+        match tp.as_str() {
+            "svooc_mos_btb_usr" => st().cv.btb_tz = tz,
+            "usb_therm" => st().cv.usb_tz = tz,
+            "board_temp" => st().cv.board_tz = tz,
+            _ => {}
+        }
+    }
+}
+
+fn read_tz_01c(tz: &str) -> i64 {
+    if tz.is_empty() {
+        return 0;
+    }
+    let raw = rdnum(&format!("{}/temp", tz));
+    if (5_000..=120_000).contains(&raw) {
+        raw / 100
+    } else if (50..=1200).contains(&raw) {
+        raw
+    } else {
+        0
+    }
+}
+
+fn refresh_aux_thermal_cap(cap: i64, now: u64) -> i64 {
+    if cap <= 0 {
+        st().cv.aux_cap_ma = 0;
+        return 0;
+    }
+    probe_aux_thermal_zones();
+    if st().cv.btb_tz.is_empty() && st().cv.usb_tz.is_empty() && st().cv.board_tz.is_empty() {
+        st().cv.aux_cap_ma = cap;
+        return cap;
+    }
+    if st().cv.aux_last_ms != 0 && now.saturating_sub(st().cv.aux_last_ms) < 1000 && st().cv.aux_cap_ma > 0 {
+        return st().cv.aux_cap_ma.min(cap);
+    }
+    st().cv.aux_last_ms = now;
+    let btb_tz = st().cv.btb_tz.clone();
+    let usb_tz = st().cv.usb_tz.clone();
+    let board_tz = st().cv.board_tz.clone();
+    let t_btb = read_tz_01c(&btb_tz);
+    let t_usb = read_tz_01c(&usb_tz);
+    let t_board = read_tz_01c(&board_tz);
+    st().cv.aux_btb_01c = t_btb;
+    st().cv.aux_usb_01c = t_usb;
+    st().cv.aux_board_01c = t_board;
+
+    let c_btb = calc_aux_zone_cap(t_btb, 580, 640, 35, cap);
+    let c_usb = calc_aux_zone_cap(t_usb, 520, 600, 25, cap);
+    let c_board = calc_aux_zone_cap(t_board, 480, 540, 45, cap);
+    let aux_cap = c_btb.min(c_usb).min(c_board);
+    if aux_cap < cap && st().cv.aux_cap_ma >= cap {
+        note_prot_event("AUX_THERM", now);
+        logmsg(&format!(
+            "cvchg: 辅助热点护栏介入 btb={:.1}℃ usb={:.1}℃ board={:.1}℃ -> 限流上限 {}mA",
+            t_btb as f64 / 10.0,
+            t_usb as f64 / 10.0,
+            t_board as f64 / 10.0,
+            aux_cap
+        ));
+    }
+    st().cv.aux_cap_ma = aux_cap;
+    aux_cap
+}
+
+fn note_prot_event(evt: &str, now: u64) {
+    if st().cv.last_prot_evt_ms == 0 || now.saturating_sub(st().cv.last_prot_evt_ms) >= 3000 {
+        st().cv.last_prot_evt_ms = now;
+        crate::chglog::note_event(evt);
+    }
 }
 
 fn screen_settled(now_inst: Instant) -> bool {
@@ -1287,6 +1539,47 @@ fn check_ladder_health() {
     }
 }
 
+fn check_warm_health() {
+    let p = format!("{}/warm_stat", kmod_param_dir());
+    let Some(line) = rdline(&p) else {
+        st().cv.warm_health_probed = false;
+        st().cv.warm_ufcs_ok = false;
+        st().cv.warm_pps_ok = false;
+        return;
+    };
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 5 {
+        return;
+    }
+    st().cv.warm_health_probed = true;
+    st().cv.warm_ufcs_ok = parts[0] == "1";
+    st().cv.warm_pps_ok = parts[4] == "1";
+}
+
+fn warm_ready_for_proto(chgtype: i64) -> bool {
+    if st().c.cvchg_kmod_enable == 0 || st().c.cvchg_warm_hook == 0 || !kmod_available() {
+        return false;
+    }
+    if !st().cv.warm_health_probed {
+        check_warm_health();
+    }
+    match chgtype {
+        15 => st().cv.warm_ufcs_ok,
+        8 => st().cv.warm_pps_ok,
+        _ => false,
+    }
+}
+
+/// 有效温度墙：若当前协议的 warm_hook 探针未就绪，自动将温度墙收紧至 43.2℃ 防撞原厂 44.0℃ WARM 墙断崖
+fn effective_thermal_target(chgtype: i64) -> i64 {
+    let cfg = st().c.cvchg_thermal_target as i64;
+    if cfg > WARM_FALLBACK_TEMP_WALL && !warm_ready_for_proto(chgtype) {
+        WARM_FALLBACK_TEMP_WALL
+    } else {
+        cfg
+    }
+}
+
 fn sync_kernel_hooks(s: &Sample, eff: &EffThresholds) {
     let kmod_en = st().c.cvchg_kmod_enable != 0;
     let max_t = st().c.cvchg_max_temp as i64;
@@ -1360,17 +1653,31 @@ fn sync_kernel_hooks(s: &Sample, eff: &EffThresholds) {
         st().cv.ladder_hook_on = false;
     }
 
-    // 3. warm_hook（44.0℃ -> 50.0℃，保留 51.0℃+ 原厂过温强杀）
+    // 3. warm_hook（44.0℃ -> 50.0℃，保留 51.0℃+ 原厂过温强杀；严格先校验 warm_stat 探针已命中）
     if let Some(cur) = cv_param_bool("warm_hook") {
-        let want = kmod_en && warm_allow && st().c.cvchg_warm_hook != 0;
+        let proto_warm_ok = warm_ready_for_proto(s.chgtype);
+        let want = kmod_en && warm_allow && st().c.cvchg_warm_hook != 0 && proto_warm_ok;
         if want {
             if (!st().cv.warm_hook_on || !cur) && cv_param_set("warm_hook", "1") {
                 st().cv.warm_hook_on = true;
+                st().cv.warm_warn_logged = false;
                 logmsg(&format!("cvchg: warm_hook=1 temp={:.1}℃", s.temp01 as f64 / 10.0));
             }
-        } else if st().cv.warm_hook_on || cur {
-            let _ = cv_param_set("warm_hook", "0");
-            st().cv.warm_hook_on = false;
+        } else {
+            if kmod_en && warm_allow && st().c.cvchg_warm_hook != 0 && !proto_warm_ok && !st().cv.warm_warn_logged {
+                st().cv.warm_warn_logged = true;
+                logmsg(&format!(
+                    "cvchg: 警告 warm_stat 显示当前协议(type={})探针未就绪 (u_ok={} p_ok={}) -> 禁用 warm_hook 并将有效温度墙封顶至 {:.1}℃",
+                    s.chgtype,
+                    st().cv.warm_ufcs_ok as i32,
+                    st().cv.warm_pps_ok as i32,
+                    WARM_FALLBACK_TEMP_WALL as f64 / 10.0
+                ));
+            }
+            if st().cv.warm_hook_on || cur {
+                let _ = cv_param_set("warm_hook", "0");
+                st().cv.warm_hook_on = false;
+            }
         }
     } else {
         st().cv.warm_hook_on = false;
@@ -1486,6 +1793,17 @@ fn release_session(mode: ReleaseMode) {
     cv.force_check_ms = 0;
     cv.last_fv_mv = 0;
     cv.tv_derate_mv = 0;
+    cv.tv_logged_bucket = 0;
+    cv.v_win = [0; 3];
+    cv.v_win_len = 0;
+    cv.v_filt_10 = 0;
+    cv.t_filt_10 = 0;
+    cv.r_last_vbat = 0;
+    cv.r_last_ibat = 0;
+    cv.aux_last_ms = 0;
+    cv.aux_cap_ma = 0;
+    cv.last_prot_evt_ms = 0;
+    cv.warm_warn_logged = false;
     cv.th_hist.clear();
     cv.th_hist_last_ms = 0;
     cv.th_pred = 0;
@@ -1522,7 +1840,9 @@ fn reset_plug_session() {
     cv.fallback_cool_hits = 0;
     cv.fallback_recover_tried = 0;
     cv.tv_derate_mv = 0;
+    cv.tv_logged_bucket = 0;
     cv.last_fv_mv = 0;
+    cv.r_int_mohm = 0;
 }
 
 fn has_any_active_artifact() -> bool {
@@ -1553,12 +1873,13 @@ pub fn is_failsafe_guard_active() -> bool {
     st().cv.failsafe_latched
 }
 
-/// 供 charge.rs 判断 cvchg 是否正在主动接管或处于保护/重协商期，避免旧版 charge_ctrl 抢写节点
+/// 供 charge.rs 判断 cvchg 是否正在主动接管或处于保护/高温/重协商期，避免旧版 charge_ctrl 抢写节点
 pub fn is_managing() -> bool {
     st().c.enable != 0
         && st().c.cvchg_enable != 0
         && (st().cv.engaged
             || st().cv.failsafe_latched
+            || st().cv.high_temp_hold
             || st().cv.tr_phase != TimerResetPhase::Idle)
 }
 
@@ -1685,12 +2006,28 @@ fn thermal_step(s: &Sample, eff: &EffThresholds, cap: i64, floor: i64, target: i
     let dt_ms = now.saturating_sub(st().cv.thermal_last_ms).min(5000) as i64;
     st().cv.thermal_last_ms = now;
     if dt_ms > 0 {
-        let err = temp01 - target;
+        let eff_target = effective_thermal_target(s.chgtype).min(target);
+        let max_t = st().c.cvchg_max_temp as i64;
+        let err = temp01 - eff_target;
         let ith = st().cv.ith_cur;
         // 显著回温到安全区（比目标低 >=2.0℃、<=44.0℃ 且电芯电压留有 >=20mV 裕量）：允许快速恢复天花板，避免长驻低功率
         let vbat_safe_raise = s.soc < SOC_CV_ONLY && s.vbat_mv < eff.setpoint - 20 && temp01 <= 440;
         let cool_recover = err <= -20 && temp01 <= 440 && !discharging && high_v && s.vbat_mv < eff.setpoint - 20;
-        let rate_ma_s = if err >= -8 || ith < cap {
+        // 高温平滑承接区（距离 max_temp 1.5℃ 内，如 48.5~50.0℃）：提前线性将天花板平稳收束向原厂 2000mA，消除 50℃ 归还悬崖
+        let pre_handover_rate = if temp01 >= max_t - 15 && temp01 < max_t && cap > 2000 {
+            let handoff_ceil = (2000 + (max_t - temp01) * (cap - 2000) / 15).clamp(floor, cap);
+            if ith > handoff_ceil {
+                let need = (handoff_ceil - ith) * 1000 / dt_ms.max(500);
+                Some(need.clamp(-180, -60))
+            } else {
+                Some(0)
+            }
+        } else {
+            None
+        };
+        let rate_ma_s = if let Some(hr) = pre_handover_rate {
+            hr
+        } else if err >= -8 || ith < cap {
             // 非对称死区 [-0.4℃, +0.1℃]
             let eff_err = if err >= 2 {
                 err - 1
@@ -1728,8 +2065,11 @@ fn thermal_step(s: &Sample, eff: &EffThresholds, cap: i64, floor: i64, target: i
             if err >= 15 && slope60 >= 0 && raw_rate > -80 {
                 raw_rate = -80;
             }
-            let max_up = if cool_recover { 80 } else { 22 };
-            raw_rate.clamp(-120, max_up)
+            let max_up = if cool_recover { 80 } else { 25 };
+            raw_rate.clamp(-180, max_up)
+        } else if err >= -25 && slope60 > 6 {
+            // 距温度墙 2.5℃ 内且温升斜率 >0.6℃/min：提前弱阻尼托住温度，消除冲墙再猛砍的锯齿
+            (-((slope60 - 5) * 5 / 2)).clamp(-60, 0)
         } else {
             0
         };
@@ -1873,8 +2213,8 @@ fn update_cv_only(s: &Sample, eff: &EffThresholds) {
     }
 }
 
-/// 计算 UFCS 接管初始目标电流（按电压/温度/双芯压差裕量分层：低电压宽裕量直接贴合 120W 30s 峰值窗口，
-/// 物理斜率由内核 oplus_ufcs_current_work +200mA/200ms 平滑约束；近恒压或双芯压差偏大则保守起步）。
+/// 计算 UFCS 接管初始目标电流（融合在线内阻 R_int 零过冲前馈 + 双芯线性均衡护栏 + 电压/温度裕量）：
+/// 低电量宽裕量直接贴合 120W 峰值窗口；高电量（如 70% SOC）自动受 R_int 前馈封顶，杜绝起步盲冲撞 4561mV FAILSAFE。
 fn calc_ufcs_init_target(
     s: &Sample,
     eff: &EffThresholds,
@@ -1888,6 +2228,8 @@ fn calc_ufcs_init_target(
     } else {
         0
     };
+    let bal_cap = calc_cell_balance_cap(s.vbat_diff_mv, cap);
+    let ff_cap = calc_rint_feedforward_cap(s.vbat_mv, s.ibat_ma, eff.setpoint, current_r_int_mohm(), cap, 20);
     if !cv_only {
         if s.chgtype == 15 && cap > 0 && s.vbat_diff_mv < CELL_DIFF_SAFE_MV {
             let margin = eff.setpoint - s.vbat_mv;
@@ -1900,15 +2242,19 @@ fn calc_ufcs_init_target(
             } else {
                 0
             };
-            let ufcs_init = if init_pct > 0 { (cap * init_pct / 100).max(2000) } else { 2000 };
+            let ufcs_init = if init_pct > 0 {
+                (cap * init_pct / 100).min(ff_cap).max(2000.min(cap))
+            } else {
+                2000.min(cap)
+            };
             tc = tc.max(ufcs_init);
         } else {
-            tc = tc.max(2000);
+            tc = tc.max(2000.min(cap));
         }
     } else if tc < 300 && s.vbat_mv < eff.setpoint {
         tc = 300;
     }
-    tc.min(cap).min(ceil).max(0)
+    tc.min(cap).min(ceil).min(bal_cap).max(0)
 }
 
 fn set_initial_target(s: &Sample, eff: &EffThresholds, now: u64) {
@@ -1942,15 +2288,34 @@ fn set_initial_target(s: &Sample, eff: &EffThresholds, now: u64) {
 // ------------------------------------------------------------ 电压 PID 与 PPS 包络 ----
 fn pid_step(s: &Sample, eff: &EffThresholds, dt_ms_in: u64, pps_env: i64) -> bool {
     let dt_ms = dt_ms_in.max(1) as i64;
-    let error = eff.setpoint - s.vbat_mv;
+    let v_ctrl = filtered_vbat_mv(s.vbat_mv);
+    let r_int = current_r_int_mohm();
+    let error = eff.setpoint - v_ctrl;
     let cv = &mut st().cv;
+    let ff_cap = if s.chgtype == 15 && !cv.cv_only && cv.cap_current > 0 {
+        let headroom = if v_ctrl >= eff.warn { 5 } else { 20 };
+        calc_rint_feedforward_cap(v_ctrl, s.ibat_ma, eff.setpoint, r_int, cv.cap_current, headroom)
+    } else {
+        cv.cap_current
+    };
+
+    // 精密恒压死区（±4mV）：处于 CV 段且电压落在死区内时保持目标电流平稳，消除 ±1% 锯齿抖动
+    if (cv.cv_only || v_ctrl >= eff.setpoint - 15) && error.abs() <= 4 && s.vbat_mv <= eff.setpoint + 4 {
+        cv.pid_integral = cv.pid_integral * 3 / 4;
+        cv.pid_last_error = error;
+        if pps_env > 0 && cv.target_current > pps_env {
+            cv.target_current = pps_env.min(cv.ceiling).min(cv.cap_current).max(0);
+            return cv.target_current != cv.last_written_ma;
+        }
+        return cv.last_written_ma < 0;
+    }
 
     let pps_db = s.chgtype == 8
         && !s.discharging
         && cv.gauge_seen_fresh
-        && s.vbat_mv < eff.stop
+        && v_ctrl < eff.stop
         && cv.target_current < s.ibat_ma + 220
-        && (!cv.gauge_slow_mode || s.vbat_mv < eff.warn);
+        && (!cv.gauge_slow_mode || v_ctrl < eff.warn);
 
     if error > 0 && !cv.freeze_raise && (!cv.gauge_stale || pps_db) {
         cv.pid_integral += error * dt_ms / 1000;
@@ -1975,10 +2340,10 @@ fn pid_step(s: &Sample, eff: &EffThresholds, dt_ms_in: u64, pps_env: i64) -> boo
     let raw_deriv = (error - cv.pid_last_error) * 10_000 / deriv_dt;
     cv.pid_last_error = error;
     // 深度恒流区（UFCS 且 vbat < eff.warn 且前瞻电压 vbat+dv < eff.stop）：
-    // 屏蔽 500ms 快速爬坡期间正常 IR 压升触发的负向微分踢腿；逼近 warn 或大压升冲向 stop 时完整保留微分制动。
+    // 屏蔽快速爬坡期间正常 IR 压升触发的负向微分踢腿；逼近 warn 或大压升冲向 stop 时完整保留微分制动。
     let deriv = if s.chgtype == 15
-        && s.vbat_mv < eff.warn
-        && s.vbat_mv + cv.gauge_dv_mv.max(0) < eff.stop
+        && v_ctrl < eff.warn
+        && v_ctrl + cv.gauge_dv_mv.max(0) < eff.stop
         && raw_deriv < 0
     {
         0
@@ -1988,15 +2353,16 @@ fn pid_step(s: &Sample, eff: &EffThresholds, dt_ms_in: u64, pps_env: i64) -> boo
     let p = KP * error + KI * cv.pid_integral + KD * deriv;
 
     let mut adjust: i64 = if p > 0 { 1 } else if p < 0 { -1 } else { 0 };
-    if s.vbat_mv > eff.setpoint && adjust > 0 {
+    if (s.vbat_mv > eff.setpoint || v_ctrl > eff.setpoint) && adjust > 0 {
         adjust = 0;
     }
-    if s.vbat_mv < eff.setpoint
+    if v_ctrl < eff.setpoint
+        && s.vbat_mv < eff.setpoint
         && adjust < 0
-        && (s.vbat_mv < eff.stop
+        && (v_ctrl < eff.stop
             || !cv.gauge_fresh
             || cv.gauge_dv_mv < 8
-            || s.vbat_mv + cv.gauge_dv_mv < eff.setpoint)
+            || v_ctrl + cv.gauge_dv_mv < eff.setpoint)
     {
         adjust = 0;
     }
@@ -2008,15 +2374,15 @@ fn pid_step(s: &Sample, eff: &EffThresholds, dt_ms_in: u64, pps_env: i64) -> boo
         && !cv.freeze_raise
         && cv.thermal_drop_ms > 0
         && s.temp01 <= 440
-        && s.vbat_mv < eff.setpoint - 20
+        && v_ctrl < eff.setpoint - 20
         && ceil_cap > 0
         && cv.target_current < ceil_cap * 80 / 100;
 
     if adjust > 0 {
-        if s.vbat_mv >= eff.stop && !cool_recovery_raise {
+        if v_ctrl >= eff.stop && !cool_recovery_raise {
             adjust = 0;
         }
-        if s.vbat_mv >= eff.warn && !cv.freeze_raise && !cool_recovery_raise {
+        if v_ctrl >= eff.warn && !cv.freeze_raise && !cool_recovery_raise {
             cv.warn_tick = (cv.warn_tick + 1) % 2;
             if cv.warn_tick == 1 {
                 adjust = 0;
@@ -2045,14 +2411,14 @@ fn pid_step(s: &Sample, eff: &EffThresholds, dt_ms_in: u64, pps_env: i64) -> boo
                     && cv.target_current < cv.cap_current * RAMP_COARSE_BELOW_PCT / 100
                 {
                     if cv.gauge_slow_mode {
-                        if cv.gauge_fresh && s.vbat_mv < eff.warn {
+                        if cv.gauge_fresh && v_ctrl < eff.warn {
                             coarse_step = coarse_step.min(150);
                             coarse_ok = true;
                         }
-                    } else if s.vbat_mv < eff.setpoint - 220 && s.soc < 75 {
+                    } else if v_ctrl < eff.setpoint - 220 && s.soc < 75 {
                         coarse_step = coarse_step.min(300);
                         coarse_ok = true;
-                    } else if s.vbat_mv < eff.warn {
+                    } else if v_ctrl < eff.warn {
                         coarse_step = coarse_step.min(200);
                         coarse_ok = true;
                     } else if cool_recovery_raise {
@@ -2061,45 +2427,81 @@ fn pid_step(s: &Sample, eff: &EffThresholds, dt_ms_in: u64, pps_env: i64) -> boo
                     }
                 }
             } else {
-                // UFCS：移除 85% 断崖，低电压宽裕量下全程以电压分层步进快速爬满 100% cap（物理斜率由内核 +200mA/200ms 护航）；
-                // 宽裕量冷启动期允许先于首帧 gauge_seen_fresh 爬坡（gauge_stale 仍 2.5s 强熔断）；近 warn 自动退回精细 +1%/半频。
-                let ufcs_margin = eff.setpoint - s.vbat_mv;
+                // UFCS 平滑软着陆 + 在线 R_int 前馈封顶：
+                // 仅在低电压宽裕量（v_ctrl < 4150mV 且 R_int 前馈允许满载）才允许冷启动先于首帧爬坡；
+                // 70% SOC 等中高电压场景必须等电量计新鲜且受 ff_cap + 连续软着陆斜率（500 -> 50 mA/s）平滑逼近恒压，杜绝过冲！
+                let ufcs_margin = (eff.setpoint - v_ctrl).max(0);
                 let ufcs_balanced = s.vbat_diff_mv < CELL_DIFF_SAFE_MV;
-                let ufcs_cold_ok = ufcs_balanced && ufcs_margin >= 220 && s.soc < 75 && s.temp01 <= 435;
+                let ufcs_cold_ok = ufcs_balanced
+                    && v_ctrl < 4150
+                    && ff_cap >= cv.cap_current
+                    && ufcs_margin >= 220
+                    && s.soc < 65
+                    && s.temp01 <= 435;
                 if cv.gauge_seen_fresh || ufcs_cold_ok {
-                    if ufcs_balanced && s.vbat_mv < eff.warn {
-                        if ufcs_margin >= 220 && s.temp01 <= 440 {
-                            coarse_step = 1000;
-                        } else if ufcs_margin >= 120 {
-                            coarse_step = 500;
+                    let dt_eff = dt_ms.clamp(200, 1000);
+                    if ufcs_balanced && v_ctrl < eff.warn {
+                        let up_rate_ma_s = if ufcs_margin >= 220 && v_ctrl < 4250 && s.temp01 <= 440 && ff_cap >= cv.cap_current {
+                            1200
+                        } else if ufcs_margin >= 90 {
+                            500
                         } else {
-                            coarse_step = 250;
-                        }
+                            // 软着陆预减速区（15..90mV）：斜率从 500 线性收束至 50 mA/s
+                            50 + 450 * (ufcs_margin - 15).max(0) / 75
+                        };
+                        coarse_step = (up_rate_ma_s * dt_eff / 1000).max(50);
                         coarse_ok = true;
                     } else if !ufcs_balanced
                         && cv.gauge_seen_fresh
-                        && s.vbat_mv < eff.warn
+                        && v_ctrl < eff.warn
                         && cv.target_current < cv.cap_current * RAMP_COARSE_BELOW_PCT / 100
                     {
-                        coarse_step = 200;
+                        coarse_step = 150;
                         coarse_ok = true;
                     } else if cool_recovery_raise && cv.gauge_seen_fresh {
-                        coarse_step = 150;
+                        coarse_step = (120 * dt_eff / 1000).max(50);
                         coarse_ok = true;
                     }
                 }
             }
         }
-        let mut next = if coarse_ok {
-            cv.target_current + coarse_step
+        let mut next = if adjust > 0 {
+            let raw_next = if coarse_ok {
+                cv.target_current + coarse_step
+            } else {
+                cv.target_current * (100 + adjust) / 100
+            };
+            // 上升方向严格受 R_int 零过冲前馈 ff_cap 约束（避免高 SOC 越过恒压再摔下来）
+            if s.chgtype == 15 && !cv.cv_only && ff_cap > 0 {
+                if cv.target_current >= ff_cap {
+                    cv.target_current
+                } else {
+                    raw_next.min(ff_cap)
+                }
+            } else {
+                raw_next
+            }
         } else {
-            cv.target_current * (100 + adjust) / 100
+            // 下降方向：CV 段连续比例柔和降流（受 250 mA/s 正常斜率约束，杜绝锯齿）
+            let dt_eff = dt_ms.clamp(200, 1000);
+            let max_dn = (250 * dt_eff / 1000).max(if s.chgtype == 15 { 50 } else { 20 });
+            let prop_dn = if v_ctrl > eff.setpoint {
+                ((v_ctrl - eff.setpoint) * 18 * dt_eff / 1000).clamp(if s.chgtype == 15 { 50 } else { 20 }, max_dn)
+            } else {
+                (cv.target_current / 100).clamp(if s.chgtype == 15 { 50 } else { 10 }, max_dn)
+            };
+            cv.target_current.saturating_sub(prop_dn)
         };
-        if adjust > 0 {
+        if adjust > 0 && next > cv.target_current {
             // UFCS 按 50mA 向下取整量化：确保正向步进至少 +50mA，防止 +1% 被截断归零
             let min_inc = if s.chgtype == 15 { 50 } else { 1 };
             if next < cv.target_current + min_inc {
-                next = cv.target_current + min_inc;
+                let want = cv.target_current + min_inc;
+                next = if s.chgtype == 15 && !cv.cv_only && ff_cap > 0 {
+                    want.min(ff_cap)
+                } else {
+                    want
+                };
             }
         }
         if adjust < 0 && next >= cv.target_current && cv.target_current > 0 {
@@ -2656,11 +3058,13 @@ pub fn cvchg_tick(now_inst: Instant) {
     let eff = compute_eff_thresholds(s.chgtype, tv_derate);
     st().cv.last_eff = eff;
     update_gauge_freshness(&s, now);
+    update_signal_filters_and_rint(&s);
 
     // 60s 周期核查内核钩子健康
     if now.saturating_sub(st().cv.health_check_ms) >= 60_000 {
         st().cv.health_check_ms = now;
         check_ladder_health();
+        check_warm_health();
     }
 
     // 1. 协议掉线 / 拔线处理
@@ -2758,34 +3162,6 @@ pub fn cvchg_tick(now_inst: Instant) {
     }
 
     if st().cv.engaged && s.vbat_mv >= eff.failsafe {
-        let mut fs_tgt = if s.chgtype == 8 {
-            if st().cv.failsafe_hits == 0 || st().cv.gauge_fresh {
-                if !s.discharging && s.ibat_ma > 0 { s.ibat_ma - 600 } else { st().c.cvchg_derate_floor as i64 }
-            } else {
-                st().cv.target_current
-            }
-        } else {
-            let mut t = st().c.cvchg_derate_floor as i64;
-            if !s.discharging && s.ibat_ma > 600 {
-                t = t.min(s.ibat_ma - 600);
-            }
-            t
-        };
-        fs_tgt = fs_tgt.max(300);
-        if st().cv.target_current > fs_tgt {
-            st().cv.target_current = fs_tgt;
-        }
-        if st().cv.cap_current > 0 {
-            st().cv.target_current = st().cv.target_current.min(st().cv.cap_current);
-        }
-        if s.chgtype == 8 || s.chgtype == 15 {
-            let tgt = st().cv.target_current;
-            let _ = write_current(tgt, s.chgtype, false);
-        }
-        st().cv.pid_integral = 0;
-        st().cv.freeze_raise = true;
-        st().cv.cv_only = true;
-
         let mut counted = false;
         if s.vbat_mv >= eff.instant_fs {
             st().cv.failsafe_hits = FAILSAFE_HOLD_TICKS;
@@ -2808,15 +3184,56 @@ pub fn cvchg_tick(now_inst: Instant) {
                 counted = true;
             }
         }
-        if counted {
-            logmsg(&format!(
-                "cvchg: FAILSAFE vbat={}mV >= {}mV hits={}/{} target={}mA",
-                s.vbat_mv, eff.failsafe, st().cv.failsafe_hits, FAILSAFE_HOLD_TICKS, st().cv.target_current
-            ));
-        }
+
         if st().cv.failsafe_hits >= FAILSAFE_HOLD_TICKS && !st().cv.failsafe_latched {
             // 先置 CHG_DISABLE=1 再释放其余强控与内核钩子，避免裸奔窗口
-            latch_failsafe("cvchg: FAILSAFE 锁存 -> 先置 CHG_DISABLE=1 再释放全部电流/电压强控与钩子，直至电芯回落 <4200mV");
+            latch_failsafe(&format!(
+                "cvchg: FAILSAFE 锁存 vbat={}mV >= {}mV -> 先置 CHG_DISABLE=1 再释放全部电流/电压强控与钩子，直至电芯回落 <4200mV",
+                s.vbat_mv, eff.failsafe
+            ));
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_millis(500));
+            return;
+        }
+
+        // 分级柔和过压回撤（第 1 拍 70% / 底线 2000mA，第 2 拍 50% / 底线 1200mA），
+        // 彻底消除旧版首拍一刀砍至 910mA 引发 51W->2.8W->63W 断崖震荡的问题；第 3 拍仍过压则严格硬锁。
+        let base_ma = if !s.discharging && s.ibat_ma > 0 {
+            st().cv.target_current.min(s.ibat_ma)
+        } else {
+            st().cv.target_current
+        };
+        let cap_lim = if st().cv.cap_current > 0 { st().cv.cap_current } else { base_ma.max(2000) };
+        let fs_tgt = if s.chgtype == 8 {
+            if st().cv.failsafe_hits <= 1 {
+                (base_ma - 400).max(800.min(cap_lim))
+            } else {
+                (base_ma - 600).max(500.min(cap_lim))
+            }
+        } else if st().cv.failsafe_hits <= 1 {
+            (base_ma * 70 / 100).max(2000.min(cap_lim))
+        } else {
+            (base_ma * 50 / 100).max(1200.min(cap_lim))
+        };
+        if st().cv.target_current > fs_tgt {
+            st().cv.target_current = fs_tgt;
+        }
+        if st().cv.cap_current > 0 {
+            st().cv.target_current = st().cv.target_current.min(st().cv.cap_current);
+        }
+        if s.chgtype == 8 || s.chgtype == 15 {
+            let tgt = st().cv.target_current;
+            let _ = write_current(tgt, s.chgtype, false);
+        }
+        st().cv.pid_integral = 0;
+        st().cv.freeze_raise = true;
+        st().cv.cv_only = true;
+        if counted {
+            note_prot_event("FAILSAFE_SOFT", now);
+            logmsg(&format!(
+                "cvchg: FAILSAFE 分级柔降 vbat={}mV >= {}mV hits={}/{} target={}mA",
+                s.vbat_mv, eff.failsafe, st().cv.failsafe_hits, FAILSAFE_HOLD_TICKS, st().cv.target_current
+            ));
         }
         update_phase_label();
         st().cv.next_due = Some(now_inst + Duration::from_millis(500));
@@ -3133,6 +3550,7 @@ pub fn cvchg_tick(now_inst: Instant) {
         st().cv.freeze_raise = false;
         st().cv.drop_lo_since_ms = 0;
         check_ladder_health();
+        check_warm_health();
         st().cv.adapter_peak_ibat = 0;
         st().cv.tr_peak_ready_ms = now + 45_000;
         // 保留 fallback_to_ufcs 触发重握手后挂起的 45s 收益评估定时，避免丢失无效重握手计数
@@ -3165,8 +3583,11 @@ pub fn cvchg_tick(now_inst: Instant) {
     update_cv_only(&s, &eff);
     rearm_active_forces(now, s.chgtype, &eff);
 
-    // 温压耦合实时同步 FV_MAX（温度跨过 45/47/48.5℃ 或降温滞回恢复时平滑更新浮充电压上限）
-    if st().cv.engaged && eff.fv_target != st().cv.last_fv_mv && vot_force("FV_MAX", eff.fv_target) {
+    // 连续温压耦合实时同步 FV_MAX（带 3mV 写去抖，归零时即时恢复，防写频抖动）
+    if st().cv.engaged
+        && ((eff.fv_target - st().cv.last_fv_mv).abs() >= 3 || (st().cv.tv_derate_mv == 0 && eff.fv_target != st().cv.last_fv_mv))
+        && vot_force("FV_MAX", eff.fv_target)
+    {
         st().cv.last_fv_mv = eff.fv_target;
     }
 
@@ -3267,19 +3688,23 @@ pub fn cvchg_tick(now_inst: Instant) {
         st().cv.saw_high_v = true;
     }
 
-    // 10. 速度型 PI 温控闭环步进
+    // 10. 速度型 PI 温控闭环 + 辅助热点护栏 + 双芯线性均衡护栏（最小包络合成）
     let floor = st().c.cvchg_derate_floor as i64;
-    let th_target = st().c.cvchg_thermal_target as i64;
-    let (ceil, _) = thermal_step(&s, &eff, st().cv.cap_current, floor, th_target, now);
+    let th_target = effective_thermal_target(s.chgtype);
+    let (th_ceil, _) = thermal_step(&s, &eff, st().cv.cap_current, floor, th_target, now);
+    let aux_cap = refresh_aux_thermal_cap(st().cv.cap_current, now);
+    let bal_cap = calc_cell_balance_cap(s.vbat_diff_mv, st().cv.cap_current);
+    let ceil = th_ceil.min(aux_cap).min(bal_cap);
     st().cv.ceiling = ceil;
 
-    // 11. HARD_RED 硬红线降流
+    // 11. HARD_RED 硬红线降流（受过压柔和制动斜率 <=800mA/s 约束并记录曲线事件）
     if s.vbat_mv >= eff.hard_red {
         let mut base = st().cv.target_current;
         if !s.discharging && s.ibat_ma > 0 && base > s.ibat_ma {
             base = s.ibat_ma;
         }
-        let mut next = base * (100 - MAX_STEP_EMERG_PCT) / 100;
+        let step_cut = (base * MAX_STEP_EMERG_PCT / 100).clamp(50, 400);
+        let mut next = base.saturating_sub(step_cut);
         if s.chgtype == 8 && !s.discharging && s.ibat_ma > 550 {
             next = next.min(s.ibat_ma - 250);
         } else if s.chgtype == 15 && st().cv.last_written_ma >= 350 {
@@ -3293,6 +3718,7 @@ pub fn cvchg_tick(now_inst: Instant) {
         let _ = write_current(tgt, s.chgtype, false);
         st().cv.pid_integral = 0;
         st().cv.freeze_raise = true;
+        note_prot_event("HARD_RED", now);
         logmsg(&format!("cvchg: HARD_RED vbat={}mV >= {}mV -> target={}mA", s.vbat_mv, eff.hard_red, tgt));
         update_phase_label();
         st().cv.next_due = Some(now_inst + Duration::from_millis(500));
@@ -3388,17 +3814,17 @@ pub fn cvchg_tick(now_inst: Instant) {
         ));
     }
 
-    // 15. EMERG 过压应急降流
+    // 15. EMERG 过压应急柔降（平滑比例步进 100..400mA/拍 + 记录曲线事件）
     let dt_ms = now.saturating_sub(st().cv.pid_last_ms).max(1);
     st().cv.pid_last_ms = now;
     if s.vbat_mv > eff.volt_max {
         let exceed = s.vbat_mv - eff.volt_max;
-        let step_pct = (1 + exceed / 3).clamp(1, 8);
         let mut base = st().cv.target_current;
         if !s.discharging && s.ibat_ma > 0 && base > s.ibat_ma {
             base = s.ibat_ma;
         }
-        let mut next = base * (100 - step_pct) / 100;
+        let step_cut = (150 + 25 * exceed).clamp(100, 400);
+        let mut next = base.saturating_sub(step_cut);
         if s.chgtype == 8 && !s.discharging && s.ibat_ma > 550 && exceed >= 3 {
             next = next.min(s.ibat_ma - 250);
         } else if s.chgtype == 15 && st().cv.last_written_ma >= 350 {
@@ -3412,6 +3838,7 @@ pub fn cvchg_tick(now_inst: Instant) {
         st().cv.freeze_raise = true;
         let tgt = st().cv.target_current;
         let _ = write_current(tgt, s.chgtype, false);
+        note_prot_event("EMERG", now);
         logmsg(&format!("cvchg: EMERG vbat={}mV vmax={}mV -> target={}mA", s.vbat_mv, eff.volt_max, tgt));
         update_phase_label();
         st().cv.next_due = Some(now_inst + Duration::from_millis(500));
@@ -3583,7 +4010,7 @@ pub fn status_lines() -> String {
         && cv.cap_current >= 10_000
         && cv.last_sample.ibat_ma >= cv.cap_current * 92 / 100;
     format!(
-        "cfg_cvchg_enable={}\ncfg_cvchg_thermal_target={}\ncfg_cvchg_kmod_enable={}\ncfg_cvchg_timer_reset={}\ncfg_cvchg_peak_boost={}\ncfg_cvchg_shell_inject={}\ncvchg_phase={}\ncvchg_engaged={}\ncvchg_proto={}\ncvchg_target_ma={}\ncvchg_ceiling_ma={}\ncvchg_cap_ma={}\ncvchg_setpoint_mv={}\ncvchg_failsafe_mv={}\ncvchg_tv_derate_mv={}\ncvchg_vbat_diff_mv={}\ncvchg_th_pred={}\ncvchg_kmod={}\ncvchg_nodes_ok={}\ncvchg_kmod_err={}\ncvchg_hooks={}{}{}{}\ncvchg_shell_on={}\ncvchg_tr_count={}\ncvchg_peak_boost_cnt={}\ncvchg_peak_active={}\ncvchg_plc={}\ncvchg_drops={}\n",
+        "cfg_cvchg_enable={}\ncfg_cvchg_thermal_target={}\ncfg_cvchg_kmod_enable={}\ncfg_cvchg_timer_reset={}\ncfg_cvchg_peak_boost={}\ncfg_cvchg_shell_inject={}\ncvchg_phase={}\ncvchg_engaged={}\ncvchg_proto={}\ncvchg_target_ma={}\ncvchg_ceiling_ma={}\ncvchg_cap_ma={}\ncvchg_setpoint_mv={}\ncvchg_failsafe_mv={}\ncvchg_tv_derate_mv={}\ncvchg_vbat_diff_mv={}\ncvchg_th_pred={}\ncvchg_r_int_mohm={}\ncvchg_aux_cap_ma={}\ncvchg_warm_ok={}{}\ncvchg_kmod={}\ncvchg_nodes_ok={}\ncvchg_kmod_err={}\ncvchg_hooks={}{}{}{}\ncvchg_shell_on={}\ncvchg_tr_count={}\ncvchg_peak_boost_cnt={}\ncvchg_peak_active={}\ncvchg_plc={}\ncvchg_drops={}\n",
         c.cvchg_enable,
         c.cvchg_thermal_target,
         c.cvchg_kmod_enable,
@@ -3601,6 +4028,10 @@ pub fn status_lines() -> String {
         cv.tv_derate_mv,
         cv.last_sample.vbat_diff_mv,
         cv.th_pred,
+        current_r_int_mohm(),
+        cv.aux_cap_ma,
+        cv.warm_ufcs_ok as i32,
+        cv.warm_pps_ok as i32,
         kmod as i32,
         nodes_ok,
         cv.kmod_last_err,
@@ -3649,10 +4080,17 @@ pub fn doctor_lines() -> String {
         d.vbatt_ov_mv, d.fv_mv, d.ufcs_hw_mv, d.auto_setpoint, d.auto_pps_sp, d.hw_failsafe_cap, d.ufcs_curr_max
     ));
     o.push_str(&format!(
-        "cvchg thermal_tgt={:.1}℃ max_temp={:.1}℃ resume_temp={:.1}℃ plc={}({})\n",
+        "cvchg thermal_tgt={:.1}℃ max_temp={:.1}℃ resume_temp={:.1}℃ warm_ok={}/{} r_int={}mOhm aux_cap={}mA(btb={:.1} usb={:.1} board={:.1}) plc={}({})\n",
         st().c.cvchg_thermal_target as f64 / 10.0,
         st().c.cvchg_max_temp as f64 / 10.0,
         st().c.cvchg_resume_temp as f64 / 10.0,
+        st().cv.warm_ufcs_ok as i32,
+        st().cv.warm_pps_ok as i32,
+        current_r_int_mohm(),
+        st().cv.aux_cap_ma,
+        st().cv.aux_btb_01c as f64 / 10.0,
+        st().cv.aux_usb_01c as f64 / 10.0,
+        st().cv.aux_board_01c as f64 / 10.0,
         plc_on as i32,
         if plc_code.is_empty() { "-" } else { plc_code.as_str() }
     ));
@@ -3700,16 +4138,46 @@ mod tests {
 
     #[test]
     fn tv_derate_hysteresis_smooth_envelope() {
-        assert_eq!(calc_tv_derate(0, 449), 0);
-        assert_eq!(calc_tv_derate(0, 450), 15);
-        assert_eq!(calc_tv_derate(15, 445), 15); // 滞回保持
-        assert_eq!(calc_tv_derate(15, 440), 0);  // 降温 >=1.0℃ 恢复
-        assert_eq!(calc_tv_derate(15, 470), 30);
-        assert_eq!(calc_tv_derate(30, 465), 30);
-        assert_eq!(calc_tv_derate(30, 460), 15);
+        // 连续线性升温（44.0->0mV, 1mV/0.1℃，零 15mV 阶跃）
+        assert_eq!(calc_tv_derate(0, 440), 0);
+        assert_eq!(calc_tv_derate(0, 445), 5);
+        assert_eq!(calc_tv_derate(5, 450), 10);
+        assert_eq!(calc_tv_derate(10, 452), 12);
+        assert_eq!(calc_tv_derate(12, 470), 30);
         assert_eq!(calc_tv_derate(30, 485), 45);
-        assert_eq!(calc_tv_derate(45, 478), 45);
-        assert_eq!(calc_tv_derate(45, 475), 30);
+        assert_eq!(calc_tv_derate(45, 495), 45);
+        // 0.6℃ 降温滞回与连续平稳恢复
+        assert_eq!(calc_tv_derate(45, 480), 45); // 仅降 0.5℃，滞回保持
+        assert_eq!(calc_tv_derate(45, 478), 44); // 降 0.7℃，平滑 -1mV
+        assert_eq!(calc_tv_derate(44, 445), 11);
+        assert_eq!(calc_tv_derate(11, 440), 6);
+        assert_eq!(calc_tv_derate(6, 434), 0);   // 43.4℃ 完全归 0
+    }
+
+    #[test]
+    fn rint_feedforward_and_linear_balance_and_aux_guards_prevent_cliffs() {
+        // 复现实机 22:33:10 (soc=70%, vbat=4294mV, ibat=2588mA, R_int=48mOhm, sp=4530mV):
+        // 前馈上限自动锁在 ~7083mA（而非盲冲 10900mA 撞 4561mV FAILSAFE 摔回 910mA）
+        let ff_hi = calc_rint_feedforward_cap(4294, 2588, 4530, 48, 10900, 20);
+        assert!((6500..=7200).contains(&ff_hi), "got ff_hi={}", ff_hi);
+
+        // 低 SOC 宽裕量 (vbat=3980mV, ibat=3200mA) 放行满载 10900mA
+        assert_eq!(calc_rint_feedforward_cap(3980, 3200, 4530, 48, 10900, 20), 10900);
+
+        // 近恒压降温恢复段 (vbat=4505mV, ibat=1050mA, headroom=5mV) 留足空间平稳抬流
+        let ff_cv = calc_rint_feedforward_cap(4505, 1050, 4530, 48, 3000, 5);
+        assert!(ff_cv >= 1400, "got ff_cv={}", ff_cv);
+
+        // 双芯线性均衡护栏（35mV 以下全放行，52mV 居中平滑，>=70mV 封顶 2000mA）
+        assert_eq!(calc_cell_balance_cap(35, 10900), 10900);
+        let mid = calc_cell_balance_cap(52, 10900);
+        assert!(mid > 5000 && mid < 7500, "got mid={}", mid);
+        assert_eq!(calc_cell_balance_cap(70, 10900), 2000);
+
+        // 辅助热点线性护栏（btb 58~64C -> 100%~35%）
+        assert_eq!(calc_aux_zone_cap(580, 580, 640, 35, 10000), 10000);
+        assert_eq!(calc_aux_zone_cap(610, 580, 640, 35, 10000), 6750);
+        assert_eq!(calc_aux_zone_cap(640, 580, 640, 35, 10000), 3500);
     }
 
     #[test]
