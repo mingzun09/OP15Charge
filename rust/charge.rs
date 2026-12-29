@@ -16,6 +16,16 @@ fn ps(node: &str) -> String {
 }
 
 pub fn battery_cap() -> i64 {
+    if crate::unlock::real_soc_active() {
+        for rel in ["class/oplus_chg/battery/chip_soc", "devices/virtual/oplus_chg/battery/chip_soc"] {
+            let p = format!("{}/{}", st().p.sys, rel);
+            if let Some(v) = rdline(&p).and_then(|s| s.parse::<i64>().ok()) {
+                if (0..=100).contains(&v) {
+                    return v;
+                }
+            }
+        }
+    }
     rdnum(&ps("battery/capacity"))
 }
 

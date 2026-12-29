@@ -213,6 +213,7 @@ fn append_row(ps: &charge::PowerState, mono_ms: u64, note: String) {
 
 pub struct LiveTelemetry {
     pub soc: i64,
+    pub ui_soc: i64,
     pub vbat_mv: i64,
     pub ibat_ma: i64,
     pub ibus_ma: i64,

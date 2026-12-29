@@ -1205,6 +1205,81 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(st_end["state"]["active_mode"], "factory")
         self.assertEqual(self.vot_active("GAUGE_SHUTDOWN_VOLTAGE"), "0")
 
+    def test_27_real_soc_syncs_charging_telemetry_cvchg_and_chglog(self):
+        """Enabling unlock real_soc switches plugged charging status, cvchg CV_ONLY/peak gates, and chglog CSV SOC from ui_soc to real chip_soc."""
+        import json
+        vot = self.fake.proc / "oplus-votable"
+        for name, st_txt in (
+            ("GAUGE_SHUTDOWN_VOLTAGE", "GAUGE_SHUTDOWN_VOLTAGE: SUPER_ENDURANCE_MODE_VOTER: en=1 v=2900\nGAUGE_SHUTDOWN_VOLTAGE: effective=SUPER_ENDURANCE_MODE_VOTER type=Max v=2900\n"),
+            ("TARGET_SHUTDOWN_VOLTAGE", "TARGET_SHUTDOWN_VOLTAGE: effective=DEEP_COUNT_VOTER type=Max v=2750\n"),
+            ("GAUGE_TERM_VOLTAGE", "GAUGE_TERM_VOLTAGE: effective=DEEP_COUNT_VOTER type=Max v=2900\n"),
+            ("TARGET_TERM_VOLTAGE", "TARGET_TERM_VOLTAGE: effective=DEEP_COUNT_VOTER type=Max v=2900\n"),
+        ):
+            write_text(vot / name / "force_active", "0\n", mode=0o444)
+            write_text(vot / name / "force_val", "0\n", mode=0o644)
+            write_text(vot / name / "status", st_txt)
+
+        ob = self.fake.sys / "class/oplus_chg/battery"
+        oc_virt = self.fake.sys / "devices/virtual/oplus_chg/common"
+        write_text(ob / "battery_type", "silicon_1\n")
+        write_text(ob / "vbat_uv", "2900\n")
+        write_text(ob / "chip_soc", "78\n")
+        write_text(ob / "battery_cc", "306\n")
+        write_text(oc_virt / "deep_dischg_counts", "52\n")
+        write_text(oc_virt / "deep_dischg_count_cali", "0\n")
+
+        ddrc = self.fake.sys / "firmware/devicetree/base/soc/oplus,mms_gauge/ddrc_strategy"
+        (ddrc / "strategy_ratio_range_min").mkdir(parents=True, exist_ok=True)
+        write_u32_be(ddrc.parent / "deep_spec,uv_thr", [2750])
+        write_u32_be(ddrc / "oplus,ratio_range", [20, 30, 50, 70, 90])
+        (ddrc / "oplus,temp_range").write_bytes(b"".join(struct.pack(">i", x) for x in (-100, 0, 100, 200, 350)))
+        write_u32_be(ddrc / "strategy_ratio_range_min/strategy_temp_4", [0, 2750, 2900, 0])
+
+        mod_root = self.tmp / "adb_modules"
+        mod_root.mkdir(parents=True, exist_ok=True)
+        self.env["OP15CHG_UNLOCK_MODEL"] = "PLK110"
+        self.env["OP15CHG_UNLOCK_DRY_RUN"] = "1"
+        self.env["OP15CHG_MODULES_ROOT"] = str(mod_root)
+
+        # Simulate realistic gap: ui_soc=87% (>= SOC_CV_ONLY=85%), real chip_soc/batt_soc=78% (< 85%), vbat=4320mV (< setpoint)
+        write_text(
+            ob / "battery_log_content",
+            "4320,-6200,87,78,360,360,1,15,9200,6400\n",
+        )
+        write_text(self.fake.sys / "class/power_supply/battery/capacity", "87\n")
+        write_text(self.fake.sys / "class/power_supply/battery/temp", "360\n")
+        write_text(self.fake.sys / "class/power_supply/usb/online", "1\n")
+
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        st_ui = self.kv("status")
+        # Before real_soc: uses ui_soc=87% -> cvchg enters cv_only because 87 >= 85
+        self.assertEqual(st_ui["soc_src"], "ui_soc")
+        self.assertEqual(st_ui["battery"], "87")
+        self.assertEqual(st_ui["cvchg_phase"], "cv_only")
+
+        # Turn ON real_soc (chip_soc) -> telemetry, cvchg phase, AND chglog CSV immediately switch to chip_soc=78%!
+        u_on = json.loads(self.cli("unlock", "save", "a1", "2750", "0", "1"))
+        self.assertTrue(u_on["ok"])
+        self.cli("apply")
+        time.sleep(1.3)
+        st_real = self.kv("status")
+        self.assertEqual(st_real["soc_src"], "chip_soc")
+        self.assertEqual(st_real["battery"], "78")
+        self.assertEqual(st_real["cvchg_phase"], "engaged", f"chip_soc=78% (<85) must stay in engaged fast-charge: {st_real}")
+        self.assertIn("soc_src=chip_soc", self.cli("doctor"))
+
+        # Verify chglog CSV records chip_soc=78 (not stale ui_soc=87)
+        rd = self.cli("chglog", "read", "latest")
+        self.assertIn("END_SOC=78", rd, f"chglog must record chip_soc=78 when real_soc is active:\n{rd}")
+
+        # Disable unlock/real_soc -> switches cleanly back to ui_soc=87%
+        json.loads(self.cli("unlock", "restore"))
+        self.cli("apply")
+        st_back = self.kv("status")
+        self.assertEqual(st_back["soc_src"], "ui_soc")
+        self.assertEqual(st_back["battery"], "87")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -44,6 +44,7 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
     kv("profile", profile);
     kv("screen", b(s.rt.screen).to_string());
     kv("battery", ps.soc.to_string());
+    kv("soc_src", if crate::unlock::real_soc_active() { "chip_soc" } else { "ui_soc" }.to_string());
     kv("temp", (ps.temp01 / 10).to_string());
     kv("temp01", ps.temp01.to_string());
     kv("inotify", b(s.ev.ok).to_string());

@@ -677,7 +677,8 @@ function render() {
     : (isPlugged
       ? (state.chg_status === 'Full' ? '已插线 · 电池已充满' : '已插线 · 暂停充电或旁路供电中')
       : '未连接外接电源'));
-  setText($('#chgSocLabel'), state.battery ? `电量 ${state.battery}%` : '电量 —');
+  const socSrcTag = state.soc_src === 'chip_soc' ? '（真实 chip_soc）' : '';
+  setText($('#chgSocLabel'), state.battery ? `电量 ${state.battery}%${socSrcTag}` : '电量 —');
   setText($('#chgCellsMeta'), diffMv >= 10 ? `${cells}S 电芯 · 芯差 ${diffMv}mV` : `${cells}S 电芯`);
   setWidth($('#chgSocRail'), battNum);
   setText($('#chgVolt'), mv > 0 ? (mv / 1000).toFixed(3) + 'V' : '—');
@@ -847,7 +848,9 @@ const NOTE_EVENT_MAP = {
   ENGAGE: '闭环接管',
   'RE-ENGAGE': '重新接管',
   TERMINATE: '满充交还',
-  STOCK_CHG: '原厂快充'
+  STOCK_CHG: '原厂快充',
+  SOC_CHIP: '切真实电量',
+  SOC_UI: '切UI电量'
 };
 
 function readCssColor(varName, fallback) {

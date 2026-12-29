@@ -325,9 +325,16 @@ impl UnlockDevice {
 pub struct UnlockRuntime {
     pub cached_spec: Option<DtSpec>,
     pub spec_probed: bool,
+    pub real_soc_bound: bool,
     pub active_mode: String,
     pub last_error: String,
     pub last_result: String,
+}
+
+/// 真实电量显示（chip_soc）是否处于激活态（零热路径 syscall，供 cvchg/charge/chglog 统一 SOC 口径）
+pub fn real_soc_active() -> bool {
+    (st().c.enable != 0 && st().c.unlock_enable != 0 && st().c.unlock_real_soc != 0)
+        || st().unlock.real_soc_bound
 }
 
 // ----------------------------------------------------------------- 路径解析 ----
@@ -1167,6 +1174,7 @@ pub fn read_real_soc_bind_layers() -> i32 {
 
 pub fn unbind_real_soc() -> i32 {
     if dry_run() {
+        st().unlock.real_soc_bound = false;
         return 0;
     }
     let cap = ps_batt_dir().join("capacity");
@@ -1218,11 +1226,13 @@ pub fn unbind_real_soc() -> i32 {
     if removed > 0 {
         let _ = fs::write(ps_batt_dir().join("uevent"), "change\n");
     }
+    st().unlock.real_soc_bound = false;
     removed
 }
 
 pub fn bind_real_soc() -> Result<(), String> {
     if dry_run() {
+        st().unlock.real_soc_bound = true;
         return Ok(());
     }
     let cs = oplus_batt_dir().join("chip_soc");
@@ -1258,9 +1268,11 @@ pub fn bind_real_soc() -> Result<(), String> {
         false
     };
     if ok {
+        st().unlock.real_soc_bound = true;
         let _ = fs::write(ps_batt_dir().join("uevent"), "change\n");
         Ok(())
     } else {
+        st().unlock.real_soc_bound = false;
         Err("mount --bind chip_soc -> capacity 失败（init 挂载命名空间）".into())
     }
 }
@@ -1911,6 +1923,7 @@ pub fn apply_current() -> Result<String, String> {
         }
     }
 
+    let prev_real_soc = real_soc_active();
     let mut warns: Vec<String> = Vec::new();
     if st().c.unlock_real_soc != 0 {
         if let Err(e) = bind_real_soc() {
@@ -1919,6 +1932,9 @@ pub fn apply_current() -> Result<String, String> {
         }
     } else {
         let _ = unbind_real_soc();
+    }
+    if real_soc_active() != prev_real_soc {
+        crate::cvchg::on_soc_source_changed();
     }
 
     if st().c.unlock_no_super_ps != 0 {
@@ -1957,9 +1973,13 @@ fn restore_inner(
             check_voltage_safe_for_raise(orig_term, false)?;
         }
     }
+    let prev_real_soc = real_soc_active();
     unload_uvctl_ko();
     let errs = clear_all_voltage_votables();
     let _ = unbind_real_soc();
+    if prev_real_soc && !real_soc_active() {
+        crate::cvchg::on_soc_source_changed();
+    }
     if pst.policy_applied {
         restore_super_ps_policy(pst);
     }
@@ -1987,9 +2007,13 @@ pub fn restore_only(force_low_volt: bool) -> Result<String, String> {
     let dev = resolve_device();
     let mut pst = UnlockPersist::load(&unlock_state_file());
     import_rescue_pending(&mut pst);
+    let prev_real_soc = real_soc_active();
     let res = restore_inner(&dev, &mut pst, force_low_volt, true)?;
     let _ = cfg_set("unlock_enable", "0");
     let _ = cfg_set("unlock_real_soc", "0");
+    if prev_real_soc && !real_soc_active() {
+        crate::cvchg::on_soc_source_changed();
+    }
     Ok(res)
 }
 
@@ -2047,6 +2071,7 @@ pub fn uninstall_cleanup() -> String {
 pub fn sync_on_boot() {
     let mut pst = UnlockPersist::load(&unlock_state_file());
     import_rescue_pending(&mut pst);
+    st().unlock.real_soc_bound = read_real_soc_bind_layers() > 0;
     sync_runtime_cache(&pst);
     if st().c.enable != 0 && st().c.unlock_enable != 0 {
         if let Err(e) = apply_current() {
@@ -2129,8 +2154,20 @@ pub fn build_status_json() -> String {
     let vbat_uv = read_i32_p(&oplus_batt_dir().join("vbat_uv"));
     let vbat_now = read_battery_voltage_mv();
     let temp_01c = read_i32_p(&ps_batt_dir().join("temp"));
-    let ui_soc = read_i32_p(&ps_batt_dir().join("capacity"));
+    let real_soc_layers = read_real_soc_bind_layers();
+    if !dry_run() {
+        st().unlock.real_soc_bound = real_soc_layers > 0;
+    }
     let chip_soc = read_i32_p(&oplus_batt_dir().join("chip_soc"));
+    // 已绑定 chip_soc -> capacity 时，优先从 battery_log_content 取原厂平滑 ui_soc 作为对照显示
+    let ui_soc = if real_soc_layers > 0 {
+        crate::cvchg::sample_for_log()
+            .map(|s| s.ui_soc as i32)
+            .filter(|v| (0..=100).contains(v))
+            .or_else(|| read_i32_p(&ps_batt_dir().join("capacity")))
+    } else {
+        read_i32_p(&ps_batt_dir().join("capacity"))
+    };
     let rm_mah = read_i32_p(&oplus_batt_dir().join("battery_rm"));
     let (fcc_mah, fcc_src) = read_real_fcc();
     let cc = read_i64_p(&oplus_batt_dir().join("battery_cc"));
@@ -2138,7 +2175,6 @@ pub fn build_status_json() -> String {
     let cali = read_i64_p(&oplus_common_dir().join("deep_dischg_count_cali")).unwrap_or(0);
     let btype = read_trimmed_p(&oplus_batt_dir().join("battery_type")).unwrap_or_default();
     let ddrc_eval = eval_live_ddrc(dev.dt_spec.as_ref());
-    let real_soc_layers = read_real_soc_bind_layers();
     let ko_loaded = uvctl_ko_loaded();
     let hw_term_live = if ko_loaded { ko_adsp_read() } else { None };
     let target_clamped = c.unlock_target_mv.clamp(dev.slider_min_mv, dev.slider_max_mv);
@@ -2381,7 +2417,12 @@ pub fn handle_cmd(args: &[&str]) -> String {
         "restore" => {
             let force = args.get(1).copied() == Some("force") || args.get(1).copied() == Some("--force");
             match restore_only(force) {
-                Ok(_) => build_status_json(),
+                Ok(_) => {
+                    if st().daemon {
+                        crate::cmd::state_write(true);
+                    }
+                    build_status_json()
+                }
                 Err(e) => {
                     let mut pst = UnlockPersist::load(&unlock_state_file());
                     pst.last_error = e.clone();
@@ -2413,6 +2454,7 @@ pub fn handle_cmd(args: &[&str]) -> String {
                 "real_soc" => "unlock_real_soc",
                 _ => return json_err("bad_arg", &format!("未知解容开关项: {}", key)),
             };
+            let prev_real_soc_cmd = real_soc_active();
             let prev_en = st().c.unlock_enable;
             let prev_ps = st().c.unlock_no_super_ps;
             let prev_rs = st().c.unlock_real_soc;
@@ -2424,7 +2466,15 @@ pub fn handle_cmd(args: &[&str]) -> String {
             }
             cfg_load();
             match apply_current() {
-                Ok(_) => build_status_json(),
+                Ok(_) => {
+                    if real_soc_active() != prev_real_soc_cmd {
+                        crate::cvchg::on_soc_source_changed();
+                    }
+                    if st().daemon {
+                        crate::cmd::state_write(true);
+                    }
+                    build_status_json()
+                }
                 Err(e) => {
                     let _ = cfg_set("unlock_enable", &prev_en.to_string());
                     let _ = cfg_set("unlock_no_super_ps", &prev_ps.to_string());
@@ -2435,6 +2485,7 @@ pub fn handle_cmd(args: &[&str]) -> String {
             }
         }
         "save" | "apply" => {
+            let prev_real_soc_cmd = real_soc_active();
             let dev = resolve_device();
             let mode_arg = match args.get(1).copied() {
                 None | Some("") | Some("-") => None,
@@ -2506,7 +2557,15 @@ pub fn handle_cmd(args: &[&str]) -> String {
             cfg_load();
 
             match apply_current() {
-                Ok(_) => build_status_json(),
+                Ok(_) => {
+                    if real_soc_active() != prev_real_soc_cmd {
+                        crate::cvchg::on_soc_source_changed();
+                    }
+                    if st().daemon {
+                        crate::cmd::state_write(true);
+                    }
+                    build_status_json()
+                }
                 Err(e) => {
                     let _ = cfg_set("enable", &prev.0.to_string());
                     let _ = cfg_set("unlock_enable", &prev.1.to_string());

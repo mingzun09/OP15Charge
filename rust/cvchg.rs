@@ -93,6 +93,7 @@ pub struct Sample {
     pub dischg_ma: i64, // 净放电电流 mA（充电/静默为 0）
     pub discharging: bool,
     pub soc: i64,
+    pub ui_soc: i64,
     pub temp01: i64, // 0.1℃
     pub online: bool,
     pub chgtype: i64, // 8=PPS, 14=SVOOC, 15=UFCS
@@ -847,7 +848,16 @@ fn fetch_sample_core(read_power: bool) -> Option<Sample> {
     let vbat_min_mv = get("vbat_min_mv").unwrap_or(0);
     let ibat_raw = get("ibat_ma")?;
     let ibus_ma = get("wired_ibus_ma").unwrap_or(0).max(0);
-    let soc = get("ui_soc")?;
+    let ui_soc_raw = get("ui_soc");
+    let batt_soc_raw = get("batt_soc");
+    let ui_soc = ui_soc_raw.or(batt_soc_raw)?;
+    let soc = if crate::unlock::real_soc_active() {
+        let chip_p = format!("{}/chip_soc", oplus_batt_dir());
+        let chip = rdline(&chip_p).and_then(|s| s.parse::<i64>().ok()).filter(|v| (0..=100).contains(v));
+        chip.or(batt_soc_raw.filter(|v| (0..=100).contains(v))).unwrap_or(ui_soc)
+    } else {
+        ui_soc
+    };
     let temp01 = get("batt_temp")?;
     let online_n = get("wired_online")?;
     let chgtype = get("charge_type")?;
@@ -886,6 +896,7 @@ fn fetch_sample_core(read_power: bool) -> Option<Sample> {
         dischg_ma,
         discharging,
         soc,
+        ui_soc,
         temp01,
         online: online_n == 1,
         chgtype,
@@ -2332,6 +2343,7 @@ pub fn sample_for_log() -> Option<crate::chglog::LiveTelemetry> {
     let s = fetch_sample_core(false)?;
     Some(crate::chglog::LiveTelemetry {
         soc: s.soc,
+        ui_soc: s.ui_soc,
         vbat_mv: s.vbat_mv,
         ibat_ma: s.ibat_ma,
         ibus_ma: s.ibus_ma,
@@ -2352,6 +2364,43 @@ pub fn next_wake(now: Instant) -> Option<Instant> {
         return None;
     }
     st().cv.next_due.map(|d| d.max(now))
+}
+
+/// 当「真实电量显示（chip_soc）」口径切换时，按电压安全边界立即重评估旧 SOC 锁存状态（cv_only / done_full）
+pub fn on_soc_source_changed() {
+    if !st().daemon {
+        return;
+    }
+    let src = if crate::unlock::real_soc_active() { "chip_soc" } else { "ui_soc" };
+    crate::chglog::note_event(if crate::unlock::real_soc_active() { "SOC_CHIP" } else { "SOC_UI" });
+    if st().c.enable == 0 || st().c.cvchg_enable == 0 {
+        return;
+    }
+    let Some(s) = fetch_sample_core(false) else { return };
+    st().cv.last_sample = s.clone();
+    let sp = if st().cv.last_eff.setpoint > 0 {
+        st().cv.last_eff.setpoint
+    } else {
+        st().cv.dt.auto_setpoint
+    };
+    if st().cv.engaged && st().cv.cv_only && sp > 0 && s.soc < SOC_CV_ONLY && s.vbat_mv > 0 && s.vbat_mv < sp - 40 {
+        st().cv.cv_only = false;
+        st().cv.cv_unlock_hits = 0;
+        st().cv.freeze_raise = false;
+        update_phase_label();
+        logmsg(&format!(
+            "cvchg: 电量口径切换至 {}（soc={}% vbat={}mV < {}mV）-> 解除旧 CV_ONLY 锁存",
+            src, s.soc, s.vbat_mv, sp - 40
+        ));
+    } else if st().cv.done_full && s.soc < TERM_SOC - 5 {
+        st().cv.done_full = false;
+        st().cv.term_hits = 0;
+        update_phase_label();
+        logmsg(&format!(
+            "cvchg: 电量口径切换至 {}（soc={}%）-> 解除旧满充驻留",
+            src, s.soc
+        ));
+    }
 }
 
 pub fn on_config_changed() {
@@ -3300,12 +3349,20 @@ pub fn cvchg_tick(now_inst: Instant) {
         return;
     }
 
-    // 13. 满充终止
-    if s.soc >= TERM_SOC && !s.discharging && s.ibat_ma <= TERM_CURR {
+    // 13. 满充终止（真实电量模式下保留 ui_soc=100% + 逼近恒压 + 低电流防卡死安全兜底）
+    let real_soc_mode = crate::unlock::real_soc_active();
+    let full_by_soc = s.soc >= TERM_SOC
+        || (real_soc_mode && s.soc >= 95 && s.ui_soc >= TERM_SOC && s.vbat_mv >= eff.setpoint - 20);
+    if full_by_soc && !s.discharging && s.ibat_ma <= TERM_CURR {
         st().cv.term_hits += 1;
         if st().cv.term_hits >= TERM_COUNT {
             crate::chglog::note_event("TERMINATE");
-            logmsg(&format!("cvchg: 充满终止 soc={}% ibat={}mA -> 交还原厂", s.soc, s.ibat_ma));
+            logmsg(&format!(
+                "cvchg: 充满终止 soc={}%({}) ibat={}mA -> 交还原厂",
+                s.soc,
+                if real_soc_mode { "chip_soc" } else { "ui_soc" },
+                s.ibat_ma
+            ));
             st().cv.done_full = true;
             release_session(ReleaseMode::Full);
             apply_protocol_switches();
@@ -3570,13 +3627,14 @@ pub fn doctor_lines() -> String {
     let (plc_on, plc_code) = plc_bypass_active();
     let mut o = String::new();
     o.push_str(&format!(
-        "cvchg enable={} nodes_ok={} kmod_en={} kmod_loaded={} ko_exists={} phase={} tv_derate={}mV tr_cnt={} peak_boost={}(cnt={}) shell={}\n",
+        "cvchg enable={} nodes_ok={} kmod_en={} kmod_loaded={} ko_exists={} phase={} soc_src={} tv_derate={}mV tr_cnt={} peak_boost={}(cnt={}) shell={}\n",
         st().c.cvchg_enable,
         ok as i32,
         st().c.cvchg_kmod_enable,
         kmod as i32,
         exists(&ko_path) as i32,
         if st().cv.phase.is_empty() { "idle" } else { st().cv.phase.as_str() },
+        if crate::unlock::real_soc_active() { "chip_soc" } else { "ui_soc" },
         st().cv.tv_derate_mv,
         st().cv.timer_reset_count,
         st().c.cvchg_peak_boost,
@@ -3730,6 +3788,7 @@ mod tests {
             dischg_ma: 0,
             discharging: false,
             soc: 25,
+            ui_soc: 25,
             temp01: 330,
             online: true,
             chgtype: 15,

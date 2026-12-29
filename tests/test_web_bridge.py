@@ -171,7 +171,7 @@ class WebBridgeTests(unittest.TestCase):
             conn.settimeout(5)
             conn.connect(str(self.data / 'control.sock'))
             conn.sendall(b'version\n')
-            self.assertIn(b'v1.2.0', conn.recv(1024))
+            self.assertIn(b'v1.2.1', conn.recv(1024))
 
     def test_02_static_and_auth_boundaries(self):
         for path in ('/version', '/', '/app.js', '/unlock.js', '/style.css'):
@@ -444,7 +444,8 @@ function make(hash = '', store = new Map()) {
   assert.equal(g.nodes.get('#chgHero').dataset.mode, 'slow');
   assert(g.nodes.get('#chgModeHint').textContent.includes('净耗 1.4W'));
 
-  g.run("state={profile:'active',runner:'running',cfg_enable:'1',plugged:'1',charging:'1',chg_net_dischg:'0',chg_proto:'UFCS',chg_w:'934',chg_in_w:'1046',chg_mv:'4285',chg_ma:'10900',battery:'32',cfg_cvchg_enable:'1',cfg_cvchg_timer_reset:'1',cfg_cvchg_peak_boost:'1',cvchg_phase:'engaged',cvchg_engaged:'1',cvchg_proto:'UFCS',cvchg_target_ma:'10900',cvchg_ceiling_ma:'10900',cvchg_setpoint_mv:'4530',cvchg_peak_boost_cnt:'1',cvchg_peak_active:'1',cvchg_vbat_diff_mv:'22'}; render();");
+  g.run("state={profile:'active',runner:'running',cfg_enable:'1',soc_src:'chip_soc',plugged:'1',charging:'1',chg_net_dischg:'0',chg_proto:'UFCS',chg_w:'934',chg_in_w:'1046',chg_mv:'4285',chg_ma:'10900',battery:'32',cfg_cvchg_enable:'1',cfg_cvchg_timer_reset:'1',cfg_cvchg_peak_boost:'1',cvchg_phase:'engaged',cvchg_engaged:'1',cvchg_proto:'UFCS',cvchg_target_ma:'10900',cvchg_ceiling_ma:'10900',cvchg_setpoint_mv:'4530',cvchg_peak_boost_cnt:'1',cvchg_peak_active:'1',cvchg_vbat_diff_mv:'22'}; render();");
+  assert(g.nodes.get('#chgSocLabel').textContent.includes('真实 chip_soc'));
   assert(g.nodes.get('#chgModeHint').textContent.includes('120W 满载冲刺'));
   assert(g.nodes.get('#chgModeHint').textContent.includes('端口输入 104.6W'));
   assert(g.nodes.get('#chgCellsMeta').textContent.includes('芯差 22mV'));
