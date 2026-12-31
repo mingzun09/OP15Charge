@@ -1,5 +1,17 @@
 # 变更说明
 
+## v1.3.1 · 2026-12-31
+
+对照一加 15 官方 2S 串联硅碳电芯规格（典型 `2×3650 mAh / 27.6 Wh`，额定 `2×3575 mAh / 27.03 Wh`，整组电压 `<= 9.10 V` / 单芯 `<= 4.55 V`）及开源内核仓库 `OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850`（`oplus-chg-24831.dtsi`、`oplus_chg_{ufcs,pps,comm}.c`）与实机 ColorOS 17 DTBO，全面收紧控充电压与电流安全上限：
+
+- **严格锁死单芯 `<= 4.55 V`（整组 `<= 9.10 V`）电压安全边界**：
+  - `hw_failsafe_cap` 由 `4555 mV` 收紧至 **`4550 mV`**（`= min(vbatt_ov - 50, ufcs_hw - 30, 4550)`），默认 UFCS 恒压点 `4530 mV` / PPS `4520 mV`、`FV_MAX <= 4540 mV`、`hard_red = 4540 mV`、`failsafe = 4550 mV`；
+  - 单拍瞬断保护 `instant_fs` 由 `4575 mV` 收紧至 **`4560 mV`**（`9.12 V`，距 `ufcs_full_normal_hw_vbat=4580 mV` 留 `20 mV`、距 `vbatt-ov=4600 mV` 留 `40 mV`）；
+  - `rust/cfg.rs` 手动配置上限收紧至 `cvchg_setpoint <= 4535 mV`、`cvchg_pps_setpoint <= 4530 mV`；`kmod/cvchg.c` 内核参数 `ladder_vbat` 允许上限由 `4590 mV` 收紧至 **`4550 mV`**。
+- **按 DTBO 实测电流与过流红线收紧电流上限**：
+  - `probe_dt_specs()` 新增解析 `oplus,ufcs_ibat_over_oplus`（`12300 mA`）、`oplus,ufcs_ibat_over_third`（`5400 mA`）与 `oplus,pps_ibat_over_oplus`（`6400 mA`）；
+  - UFCS 手动与运行期上限由一加 13 遗留 `13700 mA` 收紧至 **`10900 mA`**（精确对齐 `oplus,curr_max_ma=10900 mA ≈ 3.0C`）；第三方 UFCS（`<= 55 W` / `ADAPTER_IMAX <= 5500 mA`）新增 `<= 5000 mA` 护栏，防触发内核 `5400 mA` `IBAT_OVER_VOTER` 断流；PPS 锁定 `500..5000 mA`。
+
 ## v1.3.0 · 2026-12-29
 
 基于一加 15（`PLK110` / ColorOS 17 / GKI 6.12）全链路只读代码与内核二进制审计，分阶段落地闭环修复与平滑双墙控充架构：

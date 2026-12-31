@@ -72,14 +72,17 @@ const WARM_FALLBACK_TEMP_WALL: i64 = 432;
 #[derive(Clone, Debug, Default)]
 pub struct DtSpecs {
     pub probed: bool,
-    pub vbatt_ov_mv: i64,     // oplus_spec,vbatt-ov-thr-mv (OP15=4600, OP13=4630)
-    pub fv_mv: i64,           // oplus_spec,fv-mv normal (OP15=4530)
-    pub ufcs_hw_mv: i64,      // oplus,ufcs_full_normal_hw_vbat (OP15=4580, OP13=4610)
-    pub ufcs_curr_max: i64,   // oplus,ufcs_charge/oplus,curr_max_ma (OP15=10900)
-    pub pps_curr_max: i64,    // oplus,pps_charge/oplus,curr_max_ma (OP15=5000)
-    pub hw_failsafe_cap: i64, // 推导出的硬件安全红线上限 (OP15=4555, OP13=4585)
-    pub auto_setpoint: i64,   // 推导出的默认 UFCS 恒压点 (OP15=4530, OP13=4560)
-    pub auto_pps_sp: i64,     // 推导出的默认 PPS 恒压点 (OP15=4520, OP13=4550)
+    pub vbatt_ov_mv: i64,          // oplus_spec,vbatt-ov-thr-mv (OP15=4600)
+    pub fv_mv: i64,                // oplus_spec,fv-mv normal (OP15=4530)
+    pub ufcs_hw_mv: i64,           // oplus,ufcs_full_normal_hw_vbat (OP15=4580)
+    pub ufcs_curr_max: i64,        // oplus,ufcs_charge/oplus,curr_max_ma (OP15=10900)
+    pub ufcs_ibat_over_oplus: i64, // oplus,ufcs_charge/oplus,ufcs_ibat_over_oplus (OP15=12300)
+    pub ufcs_ibat_over_third: i64, // oplus,ufcs_charge/oplus,ufcs_ibat_over_third (OP15=5400)
+    pub pps_curr_max: i64,         // oplus,pps_charge/oplus,curr_max_ma (OP15=5000)
+    pub pps_ibat_over_oplus: i64,  // oplus,pps_charge/oplus,pps_ibat_over_oplus (OP15=6400)
+    pub hw_failsafe_cap: i64,      // 推导出的硬件安全红线上限 (OP15=4550mV, 2S=9.10V)
+    pub auto_setpoint: i64,        // 推导出的默认 UFCS 恒压点 (OP15=4530mV)
+    pub auto_pps_sp: i64,          // 推导出的默认 PPS 恒压点 (OP15=4520mV)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -548,12 +551,16 @@ pub fn probe_dt_specs() {
     let ufcs_third_sw_mv = dt_first("soc/oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat_third").unwrap_or(0);
     let pps_sw_mv = dt_first("soc/oplus,pps_charge/oplus,pps_full_normal_sw_vbat").unwrap_or(0);
     d.ufcs_curr_max = dt_first("soc/oplus,ufcs_charge/oplus,curr_max_ma").unwrap_or(0);
+    d.ufcs_ibat_over_oplus = dt_first("soc/oplus,ufcs_charge/oplus,ufcs_ibat_over_oplus").unwrap_or(0);
+    d.ufcs_ibat_over_third = dt_first("soc/oplus,ufcs_charge/oplus,ufcs_ibat_over_third").unwrap_or(0);
     d.pps_curr_max = dt_first("soc/oplus,pps_charge/oplus,curr_max_ma").unwrap_or(0);
+    d.pps_ibat_over_oplus = dt_first("soc/oplus,pps_charge/oplus,pps_ibat_over_oplus").unwrap_or(0);
 
-    // 推导硬件绝对安全上限（至少低于电芯 HW OV 45mV，且低于 UFCS HW 满充 20mV）
-    let mut fs_cap = 4555i64; // 保守默认（一加 15 硅碳电芯安全基准）
+    // 推导硬件绝对安全上限：严守一加 15 官方 2S 整组 <=9.10V（单芯 <=4550mV），
+    // 且至少低于电芯 HW OV (4600mV) 50mV、低于 UFCS HW 满充 (4580mV) 30mV。
+    let mut fs_cap = 4550i64;
     if d.vbatt_ov_mv >= 4400 {
-        fs_cap = (d.vbatt_ov_mv - 45).clamp(4400, 4590);
+        fs_cap = (d.vbatt_ov_mv - 50).clamp(4400, 4550);
     } else {
         // DT 缺失时用 power_supply/battery/voltage_max 兜底，防止误用于 4.45V 旧电芯
         let vmax_uv = rdnum(&format!("{}/class/power_supply/battery/voltage_max", st().p.sys));
@@ -561,16 +568,16 @@ pub fn probe_dt_specs() {
             let cells = crate::charge::battery_cells().max(1) as i64;
             let cell_mv = if vmax_uv > 6_000_000 { (vmax_uv / 1000) / cells } else { vmax_uv / 1000 };
             if (4100..=4600).contains(&cell_mv) {
-                fs_cap = (cell_mv + 20).clamp(4300, 4555);
+                fs_cap = (cell_mv + 20).clamp(4300, 4550);
             }
         }
     }
     if d.ufcs_hw_mv >= 4400 {
-        fs_cap = fs_cap.min(d.ufcs_hw_mv - 20);
+        fs_cap = fs_cap.min(d.ufcs_hw_mv - 30);
     }
-    d.hw_failsafe_cap = fs_cap.clamp(4300, 4590);
+    d.hw_failsafe_cap = fs_cap.clamp(4300, 4550);
 
-    // 自动恒压点：优先取 DT 标称（三方 SW / FV），严守 <= hw_failsafe_cap - 25
+    // 自动恒压点：优先取 DT 标称（三方 SW / FV），严守 <= hw_failsafe_cap - 20（OP15=4530mV，距 4.55V 留 20mV 动态裕量）
     let nominal = if ufcs_third_sw_mv >= 4300 {
         ufcs_third_sw_mv
     } else if d.fv_mv >= 4300 {
@@ -580,21 +587,31 @@ pub fn probe_dt_specs() {
     } else {
         4530
     };
-    d.auto_setpoint = nominal.min(d.hw_failsafe_cap - 25).clamp(4200, 4565);
+    d.auto_setpoint = nominal.min(d.hw_failsafe_cap - 20).clamp(4200, 4535);
 
     let pps_nom = if pps_sw_mv >= 4200 { pps_sw_mv } else { d.auto_setpoint - 10 };
-    d.auto_pps_sp = pps_nom.min(d.auto_setpoint - 10).clamp(4200, 4555);
+    d.auto_pps_sp = pps_nom.min(d.auto_setpoint - 10).clamp(4200, 4530);
 
     if d.ufcs_curr_max <= 0 {
         d.ufcs_curr_max = 10900;
     }
+    if d.ufcs_ibat_over_oplus >= 2000 {
+        d.ufcs_curr_max = d.ufcs_curr_max.min(d.ufcs_ibat_over_oplus - 1000);
+    }
+    d.ufcs_curr_max = d.ufcs_curr_max.clamp(500, 10900);
+
     if d.pps_curr_max <= 0 {
         d.pps_curr_max = 5000;
     }
+    if d.pps_ibat_over_oplus >= 1000 {
+        d.pps_curr_max = d.pps_curr_max.min(d.pps_ibat_over_oplus - 500);
+    }
+    d.pps_curr_max = d.pps_curr_max.clamp(500, 5000);
 
     logmsg(&format!(
-        "cvchg: DT 标定 ov={}mV fv={}mV ufcs_hw={}mV -> auto_sp={}mV pps_sp={}mV fs_cap={}mV ufcs_max={}mA",
-        d.vbatt_ov_mv, d.fv_mv, d.ufcs_hw_mv, d.auto_setpoint, d.auto_pps_sp, d.hw_failsafe_cap, d.ufcs_curr_max
+        "cvchg: DT 标定 ov={}mV fv={}mV ufcs_hw={}mV -> auto_sp={}mV pps_sp={}mV fs_cap={}mV ufcs_max={}mA(ov={}/{}) pps_max={}mA",
+        d.vbatt_ov_mv, d.fv_mv, d.ufcs_hw_mv, d.auto_setpoint, d.auto_pps_sp, d.hw_failsafe_cap,
+        d.ufcs_curr_max, d.ufcs_ibat_over_oplus, d.ufcs_ibat_over_third, d.pps_curr_max
     ));
     st().cv.dt = d;
 }
@@ -990,7 +1007,7 @@ fn compute_cap(s: &Sample) -> Option<i64> {
     if s.adapter_power_mw <= 0 || s.cpa_power_mw <= 0 {
         return None;
     }
-    let dt_ufcs_max = st().cv.dt.ufcs_curr_max.clamp(500, 13700);
+    let dt_ufcs_max = st().cv.dt.ufcs_curr_max.clamp(500, 10900);
     let cfg_cap_max = if st().c.cvchg_cap_max > 0 {
         (st().c.cvchg_cap_max as i64).clamp(500, dt_ufcs_max)
     } else {
@@ -999,7 +1016,7 @@ fn compute_cap(s: &Sample) -> Option<i64> {
     let cfg_pps_max = (st().c.cvchg_pps_cap_max as i64).clamp(500, st().cv.dt.pps_curr_max.clamp(500, 5000));
     let proto_max = match s.chgtype {
         8 => cfg_cap_max.min(cfg_pps_max),
-        15 => cfg_cap_max.min(13700),
+        15 => cfg_cap_max.min(10900),
         _ => return None,
     };
     let mw = s.adapter_power_mw.min(s.cpa_power_mw);
@@ -1013,7 +1030,13 @@ fn compute_cap(s: &Sample) -> Option<i64> {
         } else if aimax > 9100 {
             cap = cap.min(aimax);
         }
-        cap = cap.min(13700);
+        // 第三方 UFCS 适配器（<=55W 且 ADAPTER_IMAX <=5500mA）额外受 DT ufcs_ibat_over_third-400 (5000mA) 护栏约束，
+        // 防止触发内核 oplus_chg_ufcs.c 5400mA IBAT_OVER_VOTER 断流。
+        let third_ov = st().cv.dt.ufcs_ibat_over_third;
+        if mw <= 55_000 && aimax > 0 && aimax <= 5500 && third_ov >= 1500 {
+            cap = cap.min(third_ov - 400);
+        }
+        cap = cap.min(10900);
     }
     (cap > 0).then_some(cap)
 }
@@ -1276,7 +1299,7 @@ fn compute_eff_thresholds(chgtype: i64, tv_derate_mv: i64) -> EffThresholds {
     let dt = &st().cv.dt;
     let c = &st().c;
     let derate = tv_derate_mv.clamp(0, 60);
-    let fs_cap = dt.hw_failsafe_cap.clamp(4300, 4590);
+    let fs_cap = dt.hw_failsafe_cap.clamp(4300, 4550);
     let sp_hi = (fs_cap - 15).max(4200);
     let base_sp = if c.cvchg_setpoint > 0 {
         (c.cvchg_setpoint as i64).clamp(4200, sp_hi)
@@ -1295,7 +1318,8 @@ fn compute_eff_thresholds(chgtype: i64, tv_derate_mv: i64) -> EffThresholds {
     }
 
     // 温压耦合动态收紧当前恒压包络；硬件红线 failsafe/instant_fs 与阶梯表锚点保持静态基准，
-    // 既保证高温高压平滑降流保护电芯，又不误触发 CHG_DISABLE=1 锁存停充或频繁改写阶梯表。
+    // 严格锁死在官方 2S 整组 <=9.10V（单芯 <=4550mV）安全红线内：
+    //   UFCS 默认：setpoint=4530 / fv=4535 / vmax=4535 / hard_red=4540 / failsafe=4550 / instant_fs=4560 / ladder=4545mV
     let eff_ufcs_sp = (base_sp - derate).clamp(4200, sp_hi);
     let eff_pps_sp = (pps_base_sp - derate).clamp(4200, eff_ufcs_sp);
 
@@ -1312,10 +1336,13 @@ fn compute_eff_thresholds(chgtype: i64, tv_derate_mv: i64) -> EffThresholds {
     };
 
     let failsafe = (base_hard_red + 10).min(fs_cap).max(base_hard_red + 5);
-    let ov_guard = if dt.vbatt_ov_mv >= 4400 { dt.vbatt_ov_mv - 20 } else { 4580 };
-    let instant_fs = (failsafe + 25).min(ov_guard);
+    let mut ov_guard = if dt.vbatt_ov_mv >= 4400 { dt.vbatt_ov_mv - 40 } else { 4560 };
+    if dt.ufcs_hw_mv >= 4400 {
+        ov_guard = ov_guard.min(dt.ufcs_hw_mv - 20);
+    }
+    let instant_fs = (failsafe + 10).min(ov_guard).max(failsafe + 5);
     let fv_target = (setpoint + 5).min(fs_cap - 10).max(setpoint);
-    let ladder_mv = (base_sp + 15).min(failsafe - 5).clamp(4300, 4590);
+    let ladder_mv = (base_sp + 15).min(failsafe - 5).clamp(4300, 4550);
 
     EffThresholds {
         setpoint,
@@ -4076,8 +4103,9 @@ pub fn doctor_lines() -> String {
         o.push_str(&format!("cvchg kmod_err={}\n", st().cv.kmod_last_err));
     }
     o.push_str(&format!(
-        "cvchg dt ov={}mV fv={}mV ufcs_hw={}mV auto_sp={}mV pps_sp={}mV fs_cap={}mV ufcs_max={}mA\n",
-        d.vbatt_ov_mv, d.fv_mv, d.ufcs_hw_mv, d.auto_setpoint, d.auto_pps_sp, d.hw_failsafe_cap, d.ufcs_curr_max
+        "cvchg dt ov={}mV fv={}mV ufcs_hw={}mV auto_sp={}mV pps_sp={}mV fs_cap={}mV ufcs_max={}mA(ov={}/{}) pps_max={}mA\n",
+        d.vbatt_ov_mv, d.fv_mv, d.ufcs_hw_mv, d.auto_setpoint, d.auto_pps_sp, d.hw_failsafe_cap,
+        d.ufcs_curr_max, d.ufcs_ibat_over_oplus, d.ufcs_ibat_over_third, d.pps_curr_max
     ));
     o.push_str(&format!(
         "cvchg thermal_tgt={:.1}℃ max_temp={:.1}℃ resume_temp={:.1}℃ warm_ok={}/{} r_int={}mOhm aux_cap={}mA(btb={:.1} usb={:.1} board={:.1}) plc={}({})\n",
@@ -4244,7 +4272,7 @@ mod tests {
             volt_max: 4535,
             hard_red: 4540,
             failsafe: 4550,
-            instant_fs: 4575,
+            instant_fs: 4560,
             fv_target: 4535,
             ladder_mv: 4545,
         };
@@ -4297,7 +4325,7 @@ mod tests {
             volt_max: 4535,
             hard_red: 4540,
             failsafe: 4550,
-            instant_fs: 4575,
+            instant_fs: 4560,
             fv_target: 4535,
             ladder_mv: 4545,
         };

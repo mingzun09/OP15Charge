@@ -26,9 +26,9 @@ const KEYS: &[(&str, Kind)] = &[
     ("cvchg_thermal_target", Kind::Int(350, 490)),
     ("cvchg_max_temp", Kind::Int(400, 500)),
     ("cvchg_resume_temp", Kind::Int(350, 490)),
-    ("cvchg_setpoint", Kind::Int(0, 4580)),
-    ("cvchg_pps_setpoint", Kind::Int(0, 4580)),
-    ("cvchg_cap_max", Kind::Int(0, 13700)),
+    ("cvchg_setpoint", Kind::Int(0, 4535)),
+    ("cvchg_pps_setpoint", Kind::Int(0, 4530)),
+    ("cvchg_cap_max", Kind::Int(0, 10900)),
     ("cvchg_pps_cap_max", Kind::Int(500, 5000)),
     ("cvchg_derate_floor", Kind::Int(300, 2000)),
     ("cvchg_kmod_enable", Kind::Bool),
@@ -67,11 +67,11 @@ pub fn validate(key: &str, val: &str) -> Result<(), &'static str> {
         Kind::Bool => val == "0" || val == "1",
         Kind::Int(lo, hi) => {
             if key == "cvchg_setpoint" {
-                int_ok(val, 0, 0) || int_ok(val, 4300, 4580)
+                int_ok(val, 0, 0) || int_ok(val, 4300, 4535)
             } else if key == "cvchg_pps_setpoint" {
-                int_ok(val, 0, 0) || int_ok(val, 4200, 4580)
+                int_ok(val, 0, 0) || int_ok(val, 4200, 4530)
             } else if key == "cvchg_cap_max" {
-                int_ok(val, 0, 0) || int_ok(val, 500, 13700)
+                int_ok(val, 0, 0) || int_ok(val, 500, 10900)
             } else {
                 int_ok(val, *lo, *hi)
             }
@@ -111,13 +111,13 @@ fn clamp_cfg(c: &mut Cfg) {
     c.cvchg_max_temp = c.cvchg_max_temp.clamp(400, 500);
     c.cvchg_resume_temp = c.cvchg_resume_temp.clamp(350, (c.cvchg_max_temp - 10).max(350));
     if c.cvchg_setpoint != 0 {
-        c.cvchg_setpoint = c.cvchg_setpoint.clamp(4300, 4580);
+        c.cvchg_setpoint = c.cvchg_setpoint.clamp(4300, 4535);
     }
     if c.cvchg_pps_setpoint != 0 {
-        c.cvchg_pps_setpoint = c.cvchg_pps_setpoint.clamp(4200, 4580);
+        c.cvchg_pps_setpoint = c.cvchg_pps_setpoint.clamp(4200, 4530);
     }
     if c.cvchg_cap_max != 0 {
-        c.cvchg_cap_max = c.cvchg_cap_max.clamp(500, 13700);
+        c.cvchg_cap_max = c.cvchg_cap_max.clamp(500, 10900);
     }
     c.cvchg_pps_cap_max = c.cvchg_pps_cap_max.clamp(500, 5000);
     c.cvchg_derate_floor = c.cvchg_derate_floor.clamp(300, 2000);

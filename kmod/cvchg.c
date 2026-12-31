@@ -389,7 +389,7 @@ static int ladder_vbat_set(const char *val, const struct kernel_param *kp)
 
 	if (ret)
 		return ret;
-	if (v < 4400 || v > 4590)
+	if (v < 4400 || v > 4550)
 		return -EINVAL;
 	spin_lock_irqsave(&puc_spin, flags);
 	if (atomic_read(&cvchg_exiting)) {
@@ -406,7 +406,7 @@ static const struct kernel_param_ops ladder_vbat_ops = {
 	.get = cv_int_get,
 };
 module_param_cb(ladder_vbat, &ladder_vbat_ops, &ladder_vbat, 0644);
-MODULE_PARM_DESC(ladder_vbat, "target mV for last level (4400..4590, default 4545)");
+MODULE_PARM_DESC(ladder_vbat, "target mV for last level (4400..4550, default 4545)");
 
 #define PUC_DESC_OFF_DEFAULT  0x448
 #define PUC_ROW_SZ            0x14
@@ -749,7 +749,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		return puc_skip(6, "last flag bit0 not set", num, row[3]);
 
 	want = READ_ONCE(ladder_vbat);
-	if (row[1] >= 4000 && want >= 4400 && want > (int)row[1] && want <= 4590) {
+	if (row[1] >= 4000 && want >= 4400 && want > (int)row[1] && want <= 4550) {
 		unsigned long a = rows + (unsigned long)(num - 1) * PUC_ROW_SZ + PUC_ROW_VBAT;
 		unsigned long flags;
 		u32 cur_vbat = row[1];

@@ -171,7 +171,7 @@ class WebBridgeTests(unittest.TestCase):
             conn.settimeout(5)
             conn.connect(str(self.data / 'control.sock'))
             conn.sendall(b'version\n')
-            self.assertIn(b'v1.3.0', conn.recv(1024))
+            self.assertIn(b'v1.3.1', conn.recv(1024))
 
     def test_02_static_and_auth_boundaries(self):
         for path in ('/version', '/', '/app.js', '/unlock.js', '/style.css'):

@@ -2,12 +2,12 @@
   "target": "aarch64-unknown-linux-gnu",
   "linkage": "static",
   "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
-  "built_at_utc": "2026-12-29T15:21:13.020204+00:00",
-  "source_sha256": "0d2f2bcf79102c30d11da62c7d2d3cc765faddd6237fe480bbba33863fc6d3bf",
-  "binary_sha256": "8e0226e418719314fafbff08aae04ee62247532085ed32cadc69a06952f393c1",
+  "built_at_utc": "2026-12-31T04:06:48.485645+00:00",
+  "source_sha256": "e1cb7d1ede20b79ebfa4d93e5440799d202d2f9e5a12c281f62ee7b46807e3bf",
+  "binary_sha256": "9fa84078898121caf9693891a1757d62fc2df565d63ce0dd7f6832404f6e2976",
   "device_tested": false,
-  "kmod_source_sha256": "c3321eb1111fe84e326e9dd2e02999af74ba89b73ef93d97eb233d71a38b9b98",
-  "kmod_binary_sha256": "dc2cd911ed223d19102f30b764514ed93a69da94326b7c04cc3fe89aa0f7f6d6",
+  "kmod_source_sha256": "6d52cefb39ea66ae9c9f59b0bdbbfd9869ec3e54433cbca8c41b1d7d83286bfe",
+  "kmod_binary_sha256": "0ec44ee7882591778a677893250456445f4a097942328a7ce87b86e2d030b706",
   "uvctl_source_sha256": "499962a5d27fa4091847bd6ec66532d0a94c9598fe28bf3468598b20a54f17b5",
   "uvctl_binary_sha256": "791e26cfbb0254d77ff1fc5c22dce014f6435eebf7962aac03c15a4fdf673f80"
 }

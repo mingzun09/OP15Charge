@@ -1362,6 +1362,39 @@ class CvChgTests(unittest.TestCase):
         st_cool = self.kv("status")
         self.assertEqual(int(st_cool["cvchg_aux_cap_ma"]), 10900)
 
+    def test_31_op15_4550mv_9v1_voltage_and_10900ma_third_ufcs_current_caps(self):
+        """Enforces OP15 official <=4.55V (9.10V pack) & DTBO current caps: rejects >4535mV/>10900mA, instant-latches at 4560mV, and guards 3rd-party UFCS <=5000mA (<5400mA ibat_over_third)."""
+        dt = self.fake.sys / "firmware/devicetree/base/soc"
+        write_u32_be(dt / "oplus,ufcs_charge/oplus,ufcs_ibat_over_oplus", [12300])
+        write_u32_be(dt / "oplus,ufcs_charge/oplus,ufcs_ibat_over_third", [5400])
+        write_u32_be(dt / "oplus,pps_charge/oplus,pps_ibat_over_oplus", [6400])
+
+        self.start_daemon()
+        # 1. Manual config above OP15 4.55V envelope or 10900mA DT ceiling is rejected
+        for k, bad_v in (("cvchg_setpoint", "4550"), ("cvchg_setpoint", "4580"),
+                         ("cvchg_pps_setpoint", "4540"), ("cvchg_cap_max", "12000"), ("cvchg_cap_max", "13700")):
+            r = subprocess.run([self.bin, "set", k, bad_v], env=self.env, capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(r.returncode, 0, f"{k}={bad_v} should be rejected")
+            self.assertIn("err=bad_value", r.stdout)
+
+        # 2. Third-party 55W UFCS charger (ADAPTER_IMAX=5400mA) is safely bounded <=5000mA (<5400mA ibat_over_third)
+        oc = self.fake.sys / "class/oplus_chg/common"
+        write_text(oc / "adapter_power", "55000\n")
+        write_text(oc / "cpa_power", "55000\n")
+        write_text(self.fake.proc / "oplus-votable/UFCS_CURR/status", "UFCS_CURR: ADAPTER_IMAX_VOTER: en=1, v=5400\n")
+        self.cli("set", "cvchg_enable", "1")
+        st_3p = self.kv("status")
+        self.assertEqual(st_3p["cvchg_engaged"], "1")
+        self.assertEqual(st_3p["cvchg_failsafe_mv"], "4550")
+        self.assertLessEqual(int(st_3p["cvchg_cap_ma"]), 5000)
+
+        # 3. Single-cell 4560mV (9.12V pack, tightened from legacy 4575mV) triggers instant FAILSAFE CHG_DISABLE=1 in 1 tick
+        self.fake.set_sample(vbat_mv=4560, ibat_ma=-2000, soc=90, temp01=370, online=1, chgtype=15, vbus_mv=9100)
+        self.cli("apply")
+        st_inst = self.kv("status")
+        self.assertEqual(st_inst["cvchg_phase"], "failsafe", f"4560mV must instant-latch FAILSAFE: {st_inst}")
+        self.assertEqual(self.vot_active("CHG_DISABLE"), "1")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
